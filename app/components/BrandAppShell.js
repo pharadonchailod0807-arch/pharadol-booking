@@ -12,7 +12,7 @@ import { getBrandTheme } from "@/app/lib/brandThemes";
 import {
   CUSTOMER_REQUESTS_EVENT,
 } from "@/app/lib/customerRequests";
-import { safeGetObject } from "@/app/lib/safeStorage";
+import { safeGetArray, safeGetObject } from "@/app/lib/safeStorage";
 import {
   emptySidebarCounts,
   getBrandSidebarCounts,
@@ -637,6 +637,13 @@ export default function BrandAppShell({ brandId, children }) {
         return false;
       }
 
+      // Older booking screens read this cache, including after OAuth and in a fresh tab.
+      const accountKey = "central_admin_users";
+      const accounts = safeGetArray(accountKey, { maxBytes: 256 * 1024 });
+      if (!accounts.some((account) => account?.id === user.id)) {
+        const { id, name, username, role, brands, active } = user;
+        localStorage.setItem(accountKey, JSON.stringify([...accounts, { id, name, username, role, brands, active }]));
+      }
       sessionStorage.setItem("loggedIn", "true");
       sessionStorage.setItem("currentUser", JSON.stringify(user));
       sessionStorage.setItem("lastActivity", String(Date.now()));

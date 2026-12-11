@@ -303,6 +303,46 @@ try {
   await loginContext.close();
   console.log("PASS Chrome first login, refresh, two tabs and sign-out propagation");
 
+  for (const brand of ["pharadol", "adisorn"]) {
+    const context = await browser.createBrowserContext();
+    try {
+      await context.setCookie({ name: "booking_session", value: token({ ...staff, brands: [brand] }), url: origin, httpOnly: true });
+      const bookingPage = await context.newPage();
+      await bookingPage.setViewport({ width: 1440, height: 900 });
+      bookingPage.on("dialog", (dialog) => {
+        output += "Booking PDF browser dialog: " + dialog.message() + "\n";
+        void dialog.dismiss();
+      });
+      await bookingPage.evaluateOnNewDocument((currentBrand, encodedSlip) => {
+        if (location.pathname !== "/" + currentBrand) return;
+        localStorage.removeItem("central_admin_users");
+        localStorage.setItem(currentBrand + "_selectedBooking", JSON.stringify({
+          bookingNumber: "BK-20261211-0001", customerName: "ลูกค้าทดสอบ", phone: "0800000000", email: "booking@example.invalid",
+          service: "งานแต่งงาน", location: "สถานที่ทดสอบ", eventDate: "2026-12-12", startTime: "09:00", endTime: "18:00",
+          serviceItems: [{ id: "photo", name: "ถ่ายภาพ", price: 400, quantity: 1 }],
+          ...(currentBrand === "pharadol" && { slipImage: "data:image/png;base64," + encodedSlip, slipFileType: "image/png",
+            slipFileName: "slip.png", paymentAmount: 100, paymentDate: "2026-12-11" }),
+        }));
+      }, brand, png.toString("base64"));
+      await bookingPage.goto(origin + "/" + brand + "?view=customer");
+      await bookingPage.waitForFunction(() => [...document.querySelectorAll(".print-area")]
+        .some((area) => area.textContent.includes("ลูกค้าทดสอบ") && area.textContent.includes("BK-20261211-0001")));
+      const openDownload = await bookingPage.waitForFunction(() => [...document.querySelectorAll("button")]
+        .find((button) => button.textContent.includes("ดาวน์โหลด") && button.getBoundingClientRect().width > 0));
+      await openDownload.asElement().click();
+      const pdfButton = await bookingPage.waitForFunction(() => [...document.querySelectorAll("button")]
+        .find((button) => button.textContent.trim() === "PDF" && button.getBoundingClientRect().width > 0));
+      const rendered = bookingPage.waitForResponse((response) => new URL(response.url()).pathname === "/api/vector-pdf");
+      await pdfButton.asElement().click();
+      const response = await rendered;
+      assert.equal(response.status(), 200, await response.text().catch(() => ""));
+      assert.ok((await response.buffer()).subarray(0, 5).equals(Buffer.from("%PDF-")));
+    } finally {
+      await context.close();
+    }
+  }
+  console.log("PASS both real booking download menus in Chrome with a clean account cache, including payment and image slip");
+
   const page = await browser.newPage();
   await page.setViewport({ width: 1440, height: 900 });
   await page.browserContext().setCookie({ name: "booking_session", value: token(admin), url: origin, httpOnly: true });

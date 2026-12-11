@@ -1823,7 +1823,6 @@ const chooseLocationSuggestion = (suggestion) => {
 
       localStorage.setItem(BOOKING_NUMBER_MODE_KEY, "auto");
       setCustomBookingNumber("");
-      setLoadedBookingNumber("");
       const incomingSequenceOverride = Number(
         detail.sequenceOverride ??
           localStorage.getItem(NEXT_BOOKING_SEQUENCE_OVERRIDE_KEY)
