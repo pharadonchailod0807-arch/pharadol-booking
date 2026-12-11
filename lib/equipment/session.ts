@@ -1,13 +1,13 @@
 import "server-only";
 import { createClient } from "@supabase/supabase-js";
-import { verifySignedPayload } from "@/lib/auth";
+import { readSession } from "@/lib/auth";
 import { EquipmentError } from "./validation";
 
 // Current production uses signed application sessions. If the optional session
 // registry is deployed later, respect its revocations without importing pending
 // authentication changes or creating/modifying any legacy authentication table.
-export async function equipmentSessionRevoked(token: string, userId: string) {
-  const session = verifySignedPayload(token);
+export async function equipmentSessionRevoked(cookies: Parameters<typeof readSession>[0], userId: string) {
+  const session = readSession(cookies);
   if (!session?.sid || !userId) return false;
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY;

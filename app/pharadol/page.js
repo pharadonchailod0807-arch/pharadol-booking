@@ -3912,8 +3912,7 @@ const downloadPDF = async () => {
     const pdfAttachment = await createBookingPdfAttachment();
     downloadBlob(pdfAttachment.blob, pdfAttachment.filename);
   } catch (error) {
-    console.error("PDF export error:", error);
-    alert(HIGH_QUALITY_PDF_ERROR_MESSAGE);
+    alert(error?.message || HIGH_QUALITY_PDF_ERROR_MESSAGE);
   } finally {
     setIsExporting(false);
   }
@@ -4362,19 +4361,14 @@ const getPortablePdfImageSource = async (image) => {
     return compressPortablePdfImage(source);
   }
 
-  if (source.startsWith("blob:")) {
+  const url = new URL(source, window.location.href);
+  if (url.protocol === "blob:" || url.origin !== window.location.origin ||
+      url.pathname.startsWith("/api/")) {
     const dataUrl = await imageUrlToDataUrl(source);
-
-    return dataUrl
-      ? compressPortablePdfImage(dataUrl)
-      : "";
+    if (!dataUrl) throw new Error("ไม่สามารถโหลดรูปในเอกสารได้ กรุณาลองใหม่");
+    return compressPortablePdfImage(dataUrl);
   }
-
-  try {
-    return new URL(source, window.location.href).href;
-  } catch {
-    return source;
-  }
+  return url.href;
 };
 
 const copyPdfFormElementValues = (sourceRoot, clonedRoot) => {
@@ -4500,6 +4494,7 @@ const createBookingVectorPdfHtml = async () => {
         if (portableSource) {
           copiedImage.setAttribute("src", portableSource);
           copiedImage.removeAttribute("srcset");
+          copiedImage.setAttribute("loading", "eager");
         }
       }
 
@@ -4740,10 +4735,9 @@ const createBookingPdfAttachment = async ({ onStatus } = {}) => {
     if (!response.ok) {
       const result = await response.json().catch(() => ({}));
 
-      throw new Error(
-        result?.error ||
-          "ไม่สามารถสร้าง PDF แบบคมชัดได้"
-      );
+      throw new Error(response.status === 401
+        ? "เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่"
+        : result?.error || "ไม่สามารถสร้างไฟล์ PDF ได้ กรุณาลองใหม่");
     }
 
     const blob = await response.blob();
@@ -5037,8 +5031,8 @@ const sendBookingEmail = async () => {
   } catch (error) {
     console.error("Cannot create booking PDF attachment", error);
     setEmailSendStatus("error");
-    setEmailSendMessage(HIGH_QUALITY_PDF_ERROR_MESSAGE);
-    window.alert(HIGH_QUALITY_PDF_ERROR_MESSAGE);
+    setEmailSendMessage(error?.message || HIGH_QUALITY_PDF_ERROR_MESSAGE);
+    window.alert(error?.message || HIGH_QUALITY_PDF_ERROR_MESSAGE);
     setPreparingSendChannel("");
     attachmentLockRef.current = false;
     setIsPreparingAttachment(false);
@@ -5349,17 +5343,6 @@ const confirmSendBookingEmail = async () => {
       filename: emailPreview.pdfAttachment.filename,
     };
 
-    if (process.env.NODE_ENV !== "production") {
-      console.log("EMAIL SEND PAYLOAD", {
-        bookingId: emailSendPayload.bookingId,
-        bookingNumber: emailSendPayload.bookingNumber,
-        brand: emailSendPayload.brandId,
-        customerName: emailSendPayload.customerName,
-        customerEmail: emailSendPayload.customerEmail,
-        hasPdf: Boolean(emailSendPayload.pdfDriveFileId || emailSendPayload.pdfBase64),
-        pdfSource: emailSendPayload.pdfDriveFileId ? "drive" : "direct",
-      });
-    }
 
     const response = await fetch("/api/google/gmail-send", {
       method: "POST",
@@ -5370,11 +5353,11 @@ const confirmSendBookingEmail = async () => {
     });
     const result = await readJsonResponse(response);
 
-    if (!response.ok) {
+    if (!response.ok || result?.success !== true || !result.messageId) {
       throw new Error(
         getReadableErrorMessage(
-          result?.error || result,
-          "ส่งอีเมลผ่าน Gmail ไม่สำเร็จ"
+          result?.error,
+          "ยังไม่ได้รับการยืนยันจาก Gmail กรุณาตรวจสอบจดหมายที่ส่งแล้วก่อนลองใหม่"
         )
       );
     }
@@ -5405,8 +5388,8 @@ const confirmSendBookingEmail = async () => {
     setEmailSendStatus("success");
     setEmailSendMessage(
       driveUploadError
-        ? `ส่งอีเมลสำเร็จ แต่ยังอัปโหลด Drive ไม่สำเร็จ: ${driveUploadError}`
-        : "ส่งอีเมลพร้อม PDF สำเร็จแล้ว"
+        ? `Gmail รับอีเมลแล้ว แต่อัปโหลด Drive ไม่สำเร็จ: ${driveUploadError}`
+        : "Gmail รับอีเมลพร้อม PDF แล้ว"
     );
     setEmailPreview(null);
   } catch (error) {

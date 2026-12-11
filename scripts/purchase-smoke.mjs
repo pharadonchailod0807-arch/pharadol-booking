@@ -23,8 +23,10 @@ const admin = {
 };
 const centralAdmin = { ...admin, id: "local-central-admin", username: "central-tester", role: "ADMIN",
   credentialTag: accountCredentialTag("local-central-admin", storedPassword, secret) };
-function token(user) {
-  const body = Buffer.from(JSON.stringify({ type: "session", user, exp: Math.floor(Date.now() / 1000) + 1800 })).toString("base64url");
+const staff = { ...admin, id: "local-staff", username: "staff", role: "STAFF", brands: ["pharadol"],
+  email: "staff@example.invalid", credentialTag: accountCredentialTag("local-staff", storedPassword, secret) };
+function token(user, fields = {}) {
+  const body = Buffer.from(JSON.stringify({ type: "session", user, exp: Math.floor(Date.now() / 1000) + 1800, ...fields })).toString("base64url");
   return body + "." + createHmac("sha256", secret).update(body).digest("base64url");
 }
 
@@ -67,9 +69,9 @@ const get = async (path, options) => (await http(path, options)).json();
 const post = async (path, body, options) => (await http(path, { method: "POST", body, ...options })).json();
 const foundMail = (predicate) => [...stub.mail.values()].map((entry) => entry.body).findLast(predicate);
 const invitation = (email) => new URL(foundMail((message) => message.to[0] === email && message.html).text.match(/https?:\/\/\S+/)[0]).pathname;
-function readCookie(response, name) {
+function readCookie(response, name, sameSite = "strict") {
   const raw = response.headers.getSetCookie().find((line) => line.startsWith(name + "="));
-  assert.ok(raw?.includes("Secure") && raw?.includes("HttpOnly") && raw?.toLowerCase().includes("samesite=strict"));
+  assert.ok(raw?.includes("Secure") && raw?.includes("HttpOnly") && raw?.toLowerCase().includes("samesite=" + sameSite));
   return raw.split(";")[0];
 }
 async function reviewer(mailbox) {
@@ -86,13 +88,13 @@ async function reviewer(mailbox) {
 
 try {
   await migratePurchase(fixture.pool);
-  for (const file of ["supabase-admin-users.sql", "supabase-auth-provider-accounts.sql",
+  for (const file of ["supabase-admin-users.sql", "supabase-admin-users-auth-fields.sql", "supabase-auth-provider-accounts.sql",
     "supabase/migrations/202611270002_protect_account_authority.sql"]) {
     await fixture.pool.query(await readFile(file, "utf8"));
   }
-  for (const account of [admin, centralAdmin]) {
-    await fixture.pool.query("INSERT INTO admin_users(id,name,username,role,brands,password) VALUES($1,$2,$3,$4,$5,$6)",
-      [account.id, account.name, account.username, account.role, JSON.stringify(account.brands), storedPassword]);
+  for (const account of [admin, centralAdmin, staff]) {
+    await fixture.pool.query("INSERT INTO admin_users(id,name,username,role,brands,password,email) VALUES($1,$2,$3,$4,$5,$6,$7)",
+      [account.id, account.name, account.username, account.role, JSON.stringify(account.brands), storedPassword, account.email]);
   }
   stub = await startPurchaseStub(fixture.pool);
   app = spawn(process.execPath, ["node_modules/next/dist/bin/next", "start", "--port", String(port)], {
@@ -102,7 +104,9 @@ try {
       SUPABASE_SERVICE_ROLE_KEY: "local-purchase-only", PURCHASE_SUPABASE_URL: stub.url,
       PURCHASE_SUPABASE_SERVICE_ROLE_KEY: "local-purchase-only", PURCHASE_APP_URL: origin, PURCHASE_SECRET: approvalSecret,
       PHARADOL_EMAIL_FROM: "Team <sender@example.invalid>", ADISORN_EMAIL_FROM: "Studio <sender@example.invalid>",
-      PURCHASE_RESEND_API_KEY: "local-purchase-only", PURCHASE_SMOKE_STUB: stub.url, PURCHASE_TEST_EMAIL: "",
+      AUTH_URL: origin, NEXT_PUBLIC_GOOGLE_LOGIN_ENABLED: "true",
+      GOOGLE_CLIENT_ID: "fixture-google-client", GOOGLE_CLIENT_SECRET: "fixture-google-secret",
+      RESEND_API_KEY: "local-purchase-only", PURCHASE_RESEND_API_KEY: "local-purchase-only", PURCHASE_SMOKE_STUB: stub.url, PURCHASE_TEST_EMAIL: "",
       NODE_OPTIONS: "--import=" + join(process.cwd(), "tests/purchase/mail-transport.mjs"),
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -121,13 +125,79 @@ try {
   assert.equal(signedLogin.user.credentialTag, centralAdmin.credentialTag);
   const centralCookie = cookie("booking_session", token(centralAdmin));
   const accounts = await get("/api/admin/accounts", { auth: centralCookie });
-  assert.equal(accounts.users.length, 2);
+  assert.equal(accounts.users.length, 3);
   assert.ok(accounts.users.every((user) => !Object.hasOwn(user, "password")));
   await http("/api/admin/accounts", { auth: "", expected: 403 });
   await http(root + "/approvers", { auth: cookie("booking_session", token({ ...admin, credentialTag: "stale" })), expected: 403 });
   const pharadolOnly = cookie("booking_session", token({ ...admin, brands: ["pharadol"] }));
   await http(api + "/adisorn", { auth: pharadolOnly, expected: 403 });
   await http(root, { method: "POST", body: {}, expected: 403, headers: { Origin: "https://unrelated.invalid" } });
+  const login = await http("/api/auth/login", { auth: "", method: "POST",
+    body: { identifier: staff.username, password: fixturePassword, redirectTo: "/pharadol/dashboard" } });
+  assert.equal((await login.json()).redirectTo, "/pharadol/dashboard");
+  const loginCookie = readCookie(login, "booking_session", "lax");
+  assert.equal((await get("/api/auth/session", { auth: loginCookie })).user.id, staff.id);
+  assert.equal((await get("/api/auth/session?next=/adisorn/dashboard", { auth: loginCookie })).redirectTo, "/pharadol/welcome");
+  const logout = await http("/api/auth/logout", { auth: loginCookie, method: "POST" });
+  assert.ok(logout.headers.getSetCookie().every((line) => line.includes("Max-Age=0")));
+
+  const now = Math.floor(Date.now() / 1000);
+  const nearExpiry = cookie("booking_session", token(staff, { sid: randomUUID(), exp: now + 40, sessionUntil: now + 1800 }));
+  const renewal = await http("/api/auth/session", { auth: nearExpiry, method: "POST", expected: 204 });
+  const renewed = readCookie(renewal, "booking_session_renewed", "lax");
+  assert.ok((await get("/api/auth/session", { auth: nearExpiry + "; " + renewed })).expiresAt > (now + 60) * 1000);
+  await http("/api/auth/session", { auth: renewed, expected: 401 });
+  await http("/api/auth/session", { auth: cookie("booking_session", token(admin, { exp: now - 1 })), expected: 401 });
+
+  const startOne = await http("/api/auth/google?next=/pharadol/dashboard", { auth: "", expected: 307 });
+  const startTwo = await http("/api/auth/google?next=/adisorn/dashboard", { auth: "", expected: 307 });
+  const oauthCookies = [startOne, startTwo].map((response) => response.headers.getSetCookie()[0].split(";")[0]);
+  assert.notEqual(oauthCookies[0].split("=")[0], oauthCookies[1].split("=")[0]);
+  for (const [index, response] of [startOne, startTwo].entries()) {
+    const location = new URL(response.headers.get("location"));
+    assert.equal(location.hostname, "accounts.google.com");
+    const callback = new URL(location.searchParams.get("redirect_uri"));
+    assert.equal(callback.origin, origin);
+    callback.searchParams.set("state", location.searchParams.get("state"));
+    callback.searchParams.set("code", location.searchParams.get("nonce"));
+    const finished = await http(callback.pathname + callback.search, { auth: oauthCookies.join("; "), expected: 307 });
+    const next = new URL(finished.headers.get("location"));
+    assert.equal(next.searchParams.get("oauth"), "success");
+    assert.equal(next.searchParams.get("next"), index ? "/pharadol/welcome" : "/pharadol/dashboard");
+  }
+  console.log("PASS first password login, authorized deep links, logout, renewal, expiration and two Google callbacks with isolated provider responses");
+
+  const html = '<!doctype html><html lang="th"><head><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@400;700"><style>@page{size:A4}body{font:16px "Noto Sans Thai"}section+section{break-before:page}</style></head><body><section>ใบสำคัญการจอง ลูกค้าทดสอบ ยอดชำระ 400.00 บาท</section><section>หลักฐานการชำระเงิน <img src="data:image/png;base64,' + png.toString("base64") + '"></section></body></html>';
+  const bookingPdf = await http("/api/vector-pdf", { method: "POST", body: { origin, html, filename: "ใบจอง-ทดสอบ.pdf" } });
+  assert.match(bookingPdf.headers.get("Content-Disposition"), /filename\*=UTF-8''%E0/);
+  const bookingPdfBytes = Buffer.from(await bookingPdf.arrayBuffer());
+  const bookingPdfText = bookingPdfBytes.toString("latin1");
+  assert.ok(bookingPdfText.startsWith("%PDF-"));
+  assert.ok((bookingPdfText.match(/\/Type\s*\/Page\b/g) || []).length >= 2);
+  assert.match(bookingPdfText, /NotoSansThai/);
+  assert.match(bookingPdfText, /\/Subtype\s*\/Image/);
+
+  const emailPath = "/api/send-booking-email";
+  const message = {
+    brand: "pharadol", to: "booking@example.invalid", subject: "เอกสารทดสอบ", body: "ใบจองทดสอบ",
+    attachments: [{ filename: "ใบจอง.pdf", content: bookingPdfBytes.toString("base64") }],
+  };
+  stub.emptyNextAcceptance();
+  await post(emailPath, message, { expected: 502 });
+  const accepted = await post(emailPath, message);
+  const duplicate = await post(emailPath, message);
+  assert.equal(accepted.status, "accepted");
+  assert.equal(duplicate.id, accepted.id);
+  const email = [...stub.mail.values()].find((record) => record.id === accepted.id);
+  assert.deepEqual(Buffer.from(email.body.attachments[0].content, "base64"), bookingPdfBytes);
+  const receiptHeaders = { "x-email-receipt": accepted.receipt };
+  const statusPath = emailPath + "?brand=pharadol";
+  assert.equal((await get(statusPath, { headers: receiptHeaders })).status, "delivered");
+  email.event = "bounced";
+  assert.equal((await get(statusPath, { headers: receiptHeaders })).status, "bounced");
+  await http(emailPath + "?brand=adisorn", { auth: pharadolOnly, headers: receiptHeaders, expected: 403 });
+  await post(emailPath, { ...message, brand: "adisorn", to: "booking-adisorn@example.invalid" });
+  console.log("PASS multi-page booking PDF with Thai font and slip, Resend attachment, acceptance, duplicate, delivered, bounced and brand isolation");
   const newDoc = await post(root, { id: documentId, purpose: "ทดสอบใบตั้งเบิกภาษาไทย", reason: "ตรวจเอกสารหลายหน้า",
     needed_on: "24/11/2569", shipping: "40.00", discount: "9.00", vat: "0", items }, { expected: 201 });
   const path = root + "/" + newDoc.id;
@@ -164,7 +234,7 @@ try {
   assert.equal(submitted.mail[0].status, "failed");
   const job = submitted.mail[0].id;
   await Promise.all([post(path + "/retry", { id: job }), post(path + "/retry", { id: job })]);
-  assert.equal(stub.mail.size, 1);
+  assert.equal([...stub.mail.keys()].filter((key) => key.startsWith("purchase-outbox/")).length, 1);
   const invite = foundMail((message) => message.to[0] === approvers[0].email);
   assert.match(invite.html, /PHARADOL PRODUCTION/);
   assert.match(invite.html, /โปรดตรวจ &lt;รายละเอียด&gt;/);
@@ -209,6 +279,30 @@ try {
   const chrome = [process.env.CHROME_EXECUTABLE_PATH,
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome"].find((name) => name && existsSync(name));
   browser = await puppeteer.launch({ headless: true, executablePath: chrome, args: ["--no-sandbox"] });
+  const loginContext = await browser.createBrowserContext();
+  const firstTab = await loginContext.newPage();
+  await firstTab.setViewport({ width: 1440, height: 900 });
+  const ready = firstTab.waitForResponse((response) => response.url().includes("/api/auth/session?optional=1"));
+  await firstTab.goto(origin + "/login?next=%2Fpharadol%2Fdashboard");
+  await ready;
+  await firstTab.type("#login-identifier", staff.username);
+  await firstTab.type("#login-password", fixturePassword);
+  await firstTab.click('button[type="submit"]');
+  const visibleMenu = 'aside a[href="/pharadol/dashboard"]';
+  await firstTab.waitForSelector(visibleMenu, { visible: true });
+  const secondTab = await loginContext.newPage();
+  await secondTab.setViewport({ width: 1440, height: 900 });
+  await secondTab.goto(origin + "/pharadol/dashboard");
+  await secondTab.waitForSelector(visibleMenu, { visible: true });
+  await secondTab.reload();
+  await secondTab.waitForSelector(visibleMenu, { visible: true });
+  await firstTab.evaluate(() => [...document.querySelectorAll("aside button")].find((button) => button.textContent.trim() === "ออกจากระบบ").click());
+  await firstTab.waitForFunction(() => location.pathname === "/login");
+  await secondTab.bringToFront();
+  await secondTab.waitForFunction(() => location.pathname === "/login");
+  await loginContext.close();
+  console.log("PASS Chrome first login, refresh, two tabs and sign-out propagation");
+
   const page = await browser.newPage();
   await page.setViewport({ width: 1440, height: 900 });
   await page.browserContext().setCookie({ name: "booking_session", value: token(admin), url: origin, httpOnly: true });

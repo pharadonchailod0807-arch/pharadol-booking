@@ -214,7 +214,7 @@ const getReadableGoogleError = (error, brandId) => {
     return "Google token ยังไม่มีสิทธิ์ส่งอีเมลผ่าน Gmail กรุณาเชื่อมต่อ Google ใหม่เพื่ออนุญาตสิทธิ์ Gmail Compose หรือ Gmail Send";
   }
 
-  return googleError;
+  return "ไม่สามารถส่งอีเมลผ่าน Gmail ได้ กรุณาตรวจสอบข้อมูลแล้วลองอีกครั้ง";
 };
 
 export async function POST(request) {
@@ -366,9 +366,13 @@ export async function POST(request) {
       requestBody: {
         raw,
       },
-    });
+    }, { timeout: 15_000, retry: false });
 
     const messageId = sentMessage.data.id || "";
+    if (!messageId) {
+      console.error("GMAIL_ACCEPTANCE_UNCONFIRMED");
+      return Response.json({ success: false, code: "GMAIL_ACCEPTANCE_UNCONFIRMED", error: "ยังไม่ได้รับการยืนยันจาก Gmail กรุณาตรวจสอบจดหมายที่ส่งแล้วก่อนลองใหม่" }, { status: 502 });
+    }
     const threadId = sentMessage.data.threadId || "";
 
     await writeAuditLog({
@@ -383,19 +387,20 @@ export async function POST(request) {
 
     return Response.json({
       success: true,
+      status: "accepted",
       messageId,
       threadId,
     });
   } catch (error) {
-    console.error(
-      "Cannot send Gmail message:",
-      error?.response?.data?.error || error?.response?.data?.message || error?.message || "unknown error"
-    );
+    const status = Number(error?.response?.status);
+    console.error("GMAIL_SEND_FAILED", { brand: brandId, status: Number.isFinite(status) ? status : null });
 
     return Response.json(
       {
         success: false,
-        error: getReadableGoogleError(error, brandId),
+        error: status >= 400 && status < 500
+          ? getReadableGoogleError(error, brandId)
+          : "ยังไม่ได้รับการยืนยันจาก Gmail กรุณาตรวจสอบจดหมายที่ส่งแล้วก่อนลองใหม่",
       },
       { status: 500 }
     );

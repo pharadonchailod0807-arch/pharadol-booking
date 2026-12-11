@@ -266,12 +266,16 @@ export default function LoginPage() {
         setError("บัญชีนี้ไม่ได้รับอนุญาตให้เข้าใช้งานระบบ");
       } else if (oauthError) {
         setError("เข้าสู่ระบบด้วยผู้ให้บริการนี้ไม่สำเร็จ");
+      } else if (params.get("reason") === "expired") {
+        setError("เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่");
       }
 
+      if (submitLockRef.current) return;
       const controller = new AbortController();
       restoreSessionAbortRef.current = controller;
 
-      fetch("/api/auth/session", {
+      const query = new URLSearchParams({ optional: "1", next: nextPath });
+      fetch("/api/auth/session?" + query, {
         cache: "no-store",
         signal: controller.signal,
       })
@@ -283,15 +287,16 @@ export default function LoginPage() {
           return result;
         })
         .then((result) => {
+          if (controller.signal.aborted || submitLockRef.current) return;
           completeClientSession({
             user: result.user,
             activeBrand: result.activeBrand,
             users: result.users,
-            redirectTo: nextPath || result.redirectTo,
+            redirectTo: result.redirectTo,
           });
         })
         .catch((restoreError) => {
-          if (restoreError?.name === "AbortError") return;
+          if (restoreError?.name === "AbortError" || controller.signal.aborted || submitLockRef.current) return;
           clearStoredClientSession();
           if (oauthStatus === "success") {
             setError("เข้าสู่ระบบด้วยผู้ให้บริการนี้ไม่สำเร็จ");
@@ -354,7 +359,11 @@ export default function LoginPage() {
         throw new Error(result?.error || GENERAL_LOGIN_ERROR);
       }
 
-      saveUsernameHistory(result.user.username || normalizedIdentifier);
+      try {
+        saveUsernameHistory(result.user.username || normalizedIdentifier);
+      } catch {
+        // Remembering recent usernames is optional.
+      }
       completeClientSession(result);
     } catch (loginError) {
       setError(loginError?.message || GENERAL_LOGIN_ERROR);

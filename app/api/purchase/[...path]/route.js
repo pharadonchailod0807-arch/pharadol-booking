@@ -8,7 +8,7 @@ import { emailStatuses, fileLimit, statuses } from "@/lib/purchase/data";
 import {
   approvalInput, approverInput, date, email, fileInfo, id, invariant, inventoryInput, paymentInput, requisitionInput, string, version,
 } from "@/lib/purchase/validation";
-import { drainEmail, sendQueued } from "@/lib/purchase/email";
+import { drainEmail, purchaseDelivery, sendQueued } from "@/lib/purchase/email";
 import { invitation, otp, reviewSession, reviewDocument, decide } from "@/lib/purchase/review";
 import { cookieOptions, equal, inviteCookie, reviewCookie } from "@/lib/purchase/tokens";
 import { purchaseAccess } from "@/lib/purchase/access";
@@ -176,9 +176,21 @@ async function staffGet(request, path) {
   if (operation === "pdf" && path.length === 3) {
     const data = await documentDetail(brand, reqId, access, user, query.has("round") ? version(query.get("round")) : null);
     const { exportPurchasePdf } = await import("@/lib/purchase/pdf");
-    return exportPurchasePdf(data);
+    try {
+      return await exportPurchasePdf(data);
+    } catch {
+      console.error("PURCHASE_PDF_FAILED", { brand });
+      return json({ error: "ไม่สามารถสร้างไฟล์ PDF ได้ กรุณาลองใหม่", code: "PURCHASE_PDF_FAILED" }, 500);
+    }
   }
   await readDocument(brand, reqId);
+  if (operation === "email-status" && path.length === 4) {
+    const job = result(await db.from("purchase_email_outbox").select("status,provider_id")
+      .eq("id", id(target)).eq("requisition_id", reqId).maybeSingle());
+    invariant(job, "ไม่พบประวัติการส่งอีเมล", 404);
+    const delivery = job.status === "sent" && job.provider_id ? await purchaseDelivery(job.provider_id) : null;
+    return json({ status: delivery || job.status });
+  }
   if (operation === "inventory" && path.length === 3) {
     const data = await rpc("equipment_options", { p_id: reqId, p_serial: string(query.get("serial"), 160, "Serial Number") });
     invariant(data, "บันทึกการจัดซื้อให้เสร็จก่อนเพิ่มเข้าคลัง", 409);

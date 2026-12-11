@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import Image from "next/image";
+import { getBookingSession, logoutBookingSession, watchBookingSession } from "@/app/lib/bookingSession";
 import { ADISORN_LOGO_SRC } from "@/app/lib/brandDocuments";
 
 const ADMIN_USERS_KEY = "central_admin_users";
@@ -97,96 +98,49 @@ export default function AdminPage() {
         setAccountsError(error.message);
       }
     };
-    const denyAccess = () => {
-      clearStoredClientSession();
-      window.location.replace("/login?next=%2Fadmin");
-      return false;
-    };
+    const controller = new AbortController();
+    let stopWatching;
+    const applySession = (session) => {
+      if (!session || session.user.role !== "ADMIN") {
+        clearStoredClientSession();
+        setIsAuthorized(false);
+        window.location.replace(session?.redirectTo || "/login?reason=expired&next=%2Fadmin");
+        return false;
+      }
 
-    const authorizeAdminUser = (nextCurrentUser) => {
+      const { user } = session;
       sessionStorage.setItem("loggedIn", "true");
-      sessionStorage.setItem("currentUser", JSON.stringify(nextCurrentUser));
+      sessionStorage.setItem("currentUser", JSON.stringify(user));
       sessionStorage.setItem("lastActivity", String(Date.now()));
       sessionStorage.setItem("activeBrand", "admin");
-      setCurrentUser(nextCurrentUser);
+      setCurrentUser(user);
       setIsAuthorized(true);
-      loadAdminData();
       return true;
     };
 
-    const restoreServerSession = async () => {
-      const response = await fetch("/api/auth/session", { cache: "no-store" });
-      const result = await response.json().catch(() => ({}));
-
-      if (
-        !response.ok ||
-        !result?.success ||
-        !result.user ||
-        result.user.role !== "ADMIN" ||
-        result.user.active === false
-      ) {
-        throw new Error("No active admin server session");
-      }
-
-      if (Array.isArray(result.users)) {
-        localStorage.setItem(ADMIN_USERS_KEY, JSON.stringify(result.users));
-      }
-
-      clearStoredClientSession();
-      return result.user;
-    };
-
-    const verifyAccess = async () => {
+    const attempt = async () => {
       try {
-        return authorizeAdminUser(await restoreServerSession());
+        const session = await getBookingSession(controller.signal);
+        if (controller.signal.aborted || !applySession(session)) return;
+        void loadAdminData();
+        stopWatching = watchBookingSession(session, (nextSession) => {
+          if (!applySession(nextSession)) stopWatching?.();
+        }, controller.signal);
       } catch {
-        return denyAccess();
+        if (!controller.signal.aborted) {
+          setAccountsError("ไม่สามารถตรวจสอบเซสชันได้ กรุณาโหลดหน้าใหม่");
+        }
       }
     };
-
-    verifyAccess();
-
-    let activityTimer;
-
-    const updateActivity = () => {
-      window.clearTimeout(activityTimer);
-      activityTimer = window.setTimeout(() => {
-        sessionStorage.setItem("lastActivity", String(Date.now()));
-      }, 500);
-    };
-
     const handleStorage = (event) => {
-      if (
-        event.key === ADMIN_SETTINGS_KEY ||
-        event.key === ADMIN_LOG_KEY
-      ) {
-        verifyAccess();
-      }
+      if (event.key === ADMIN_SETTINGS_KEY || event.key === ADMIN_LOG_KEY) void loadAdminData();
     };
-
-    const handleFocus = () => {
-      verifyAccess();
-    };
-
-    const sessionCheck = window.setInterval(() => {
-      verifyAccess();
-    }, 60 * 1000);
-    const activityEvents = ["mousedown", "keydown", "touchstart", "scroll"];
-
-    activityEvents.forEach((eventName) =>
-      window.addEventListener(eventName, updateActivity, { passive: true })
-    );
+    void attempt();
     window.addEventListener("storage", handleStorage);
-    window.addEventListener("focus", handleFocus);
-
     return () => {
-      window.clearInterval(sessionCheck);
-      window.clearTimeout(activityTimer);
-      activityEvents.forEach((eventName) =>
-        window.removeEventListener(eventName, updateActivity)
-      );
+      controller.abort();
+      stopWatching?.();
       window.removeEventListener("storage", handleStorage);
-      window.removeEventListener("focus", handleFocus);
     };
   }, []);
 
@@ -493,9 +447,10 @@ export default function AdminPage() {
     if (!window.confirm("ต้องการออกจากระบบใช่หรือไม่?")) return;
 
     try {
-      await fetch("/api/auth/logout", { method: "POST", cache: "no-store" });
+      await logoutBookingSession();
     } catch {
-      // Continue with client-side logout even if the network request fails.
+      window.alert("ออกจากระบบไม่สำเร็จ กรุณาลองใหม่");
+      return;
     }
     clearStoredClientSession();
     window.location.replace("/login");
@@ -528,7 +483,7 @@ export default function AdminPage() {
   if (!isAuthorized) {
     return (
       <main className="flex min-h-screen items-center justify-center bg-zinc-100 text-zinc-500">
-        กำลังตรวจสอบสิทธิ์การใช้งาน...
+        {accountsError || "กำลังตรวจสอบสิทธิ์การใช้งาน..."}
       </main>
     );
   }

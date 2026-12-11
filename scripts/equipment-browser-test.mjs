@@ -381,6 +381,7 @@ try {
           body: JSON.stringify({
             success: true,
             user: admin,
+            expiresAt: Date.now() + 30 * 60 * 1000,
             activeBrand: (req.headers()["referer"] || "").includes("/adisorn/")
               ? "adisorn"
               : "pharadol",

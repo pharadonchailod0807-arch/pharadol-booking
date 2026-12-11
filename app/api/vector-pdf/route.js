@@ -1,370 +1,132 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import puppeteerCore from "puppeteer-core";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { launchPdfBrowser } from "@/lib/pdf-browser";
 import { requireApiPermission } from "@/lib/server-auth";
-import {
-  getClientIp,
-  rateLimit,
-  rejectCrossSiteRequest,
-} from "@/lib/security";
+import { getClientIp, rateLimit, rejectCrossSiteRequest } from "@/lib/security";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-let cachedChromiumPath = "";
-let chromiumDownloadPromise = null;
-let latestPdfCache = null;
+const pdfCacheLifetime = 10 * 60 * 1000;
+const viewport = { width: 1280, height: 1600, deviceScaleFactor: 1 };
+let latestPdf;
+let thaiFontCss;
 
-const PDF_CACHE_TTL_MS = 10 * 60 * 1000;
-
-const sanitizeFilename = (value) => {
-  const cleaned = String(value || "booking.pdf")
-    .replace(/[^\p{L}\p{N}._-]+/gu, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "");
-
-  return cleaned.toLowerCase().endsWith(".pdf")
-    ? cleaned
-    : `${cleaned || "booking"}.pdf`;
-};
-
-const createPdfResponse = (pdfBuffer, filename) =>
-  new Response(pdfBuffer, {
-    status: 200,
+function pdfResponse(buffer, filename) {
+  const asciiFilename = filename.replace(/[^\x20-\x7E]/g, "_");
+  return new Response(buffer, {
     headers: {
       "Content-Type": "application/pdf",
-      "Content-Disposition":
-        `attachment; filename="${filename}"`,
-      "Cache-Control": "no-store",
+      "Content-Disposition": `attachment; filename="${asciiFilename}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
     },
   });
+}
 
-const getLocalChromePath = () => {
-  const candidates = [
-    process.env.CHROME_EXECUTABLE_PATH,
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-  ].filter(Boolean);
+async function withThaiFont(html) {
+  const notoStylesheet = /<link\b[^>]*href=["']https:\/\/fonts\.googleapis\.com\/css2\?family=Noto\+Sans\+Thai[^"']*["'][^>]*>/gi;
+  if (!html.match(notoStylesheet)) return html;
 
-  return candidates.find((path) => existsSync(path)) || "";
-};
-
-const getVercelChromiumPath = async (packUrl) => {
-  if (cachedChromiumPath) {
-    return cachedChromiumPath;
-  }
-
-  if (!chromiumDownloadPromise) {
-    chromiumDownloadPromise = import(
-      "@sparticuz/chromium-min"
-    )
-      .then(({ default: chromium }) =>
-        chromium.executablePath(packUrl)
-      )
-      .then((path) => {
-        cachedChromiumPath = path;
-        return path;
-      })
-      .catch((error) => {
-        chromiumDownloadPromise = null;
-        throw error;
-      });
-  }
-
-  return chromiumDownloadPromise;
-};
-
-const launchBrowser = async (requestOrigin) => {
-  const isVercel = Boolean(process.env.VERCEL_ENV);
-
-  if (isVercel) {
-    const { default: chromium } = await import(
-      "@sparticuz/chromium-min"
-    );
-
-    const executablePath =
-      await getVercelChromiumPath(
-        `${requestOrigin}/chromium-pack.tar`
-      );
-
-    return puppeteerCore.launch({
-      args: puppeteerCore.defaultArgs({
-        args: chromium.args,
-        headless: "shell",
-      }),
-      executablePath,
-      headless: "shell",
-      defaultViewport: {
-        width: 1280,
-        height: 1600,
-        deviceScaleFactor: 1,
-      },
+  thaiFontCss ??= readFile(join(process.cwd(), "public/equipment/NotoSansThai.ttf"))
+    .then((font) => `<style>@font-face{font-family:"Noto Sans Thai";font-style:normal;font-weight:100 900;src:url(data:font/ttf;base64,${font.toString("base64")}) format("truetype")}</style>`)
+    .catch((error) => {
+      thaiFontCss = undefined;
+      throw error;
     });
+  return html.replace(notoStylesheet, await thaiFontCss);
+}
+
+function allowResource(resource, origin) {
+  if (resource.url().startsWith("data:") || resource.url() === "about:blank") return true;
+  if (resource.method() !== "GET") return false;
+
+  const url = new URL(resource.url());
+  if (url.origin === origin) {
+    return url.pathname.startsWith("/_next/static/") || url.pathname === "/_next/image" ||
+      (!url.pathname.startsWith("/api/") && /\.(?:css|woff2?|ttf|png|jpe?g|gif|webp|svg|ico)$/i.test(url.pathname));
   }
-
-  const localChromePath = getLocalChromePath();
-
-  if (localChromePath) {
-    return puppeteerCore.launch({
-      executablePath: localChromePath,
-      headless: true,
-      args: [
-        "--no-sandbox",
-        "--disable-setuid-sandbox",
-      ],
-      defaultViewport: {
-        width: 1280,
-        height: 1600,
-        deviceScaleFactor: 1,
-      },
-    });
-  }
-
-  const puppeteer = await import("puppeteer");
-
-  return puppeteer.default.launch({
-    headless: true,
-    defaultViewport: {
-      width: 1280,
-      height: 1600,
-      deviceScaleFactor: 1,
-    },
-  });
-};
+  return ["https://fonts.googleapis.com", "https://fonts.gstatic.com"].includes(url.origin) &&
+    ["stylesheet", "font"].includes(resource.resourceType());
+}
 
 export async function POST(request) {
+  const blockedCrossSite = rejectCrossSiteRequest(request);
+  if (blockedCrossSite) return blockedCrossSite;
+
+  const auth = requireApiPermission({
+    request,
+    permission: "bookings.view",
+    deniedMessage: "ไม่มีสิทธิ์สร้าง PDF ใบจอง",
+  });
+  if (auth.response) return auth.response;
+
+  const limited = rateLimit({
+    key: `vector-pdf:${auth.user.id || auth.user.username}:${getClientIp(request)}`,
+    limit: 20,
+    windowMs: pdfCacheLifetime,
+    message: "สร้าง PDF บ่อยเกินไป กรุณารอสักครู่แล้วลองใหม่",
+  });
+  if (limited) return limited;
+
+  const payload = await request.json().catch(() => null);
+  const html = typeof payload?.html === "string" ? payload.html : "";
+  if (html.length < 100) {
+    return Response.json({ error: "ไม่พบข้อมูลเอกสารสำหรับสร้าง PDF" }, { status: 400 });
+  }
+  if (Buffer.byteLength(html) > 4_000_000) {
+    return Response.json({ error: "ข้อมูลเอกสารมีขนาดใหญ่เกินไป กรุณาลดขนาดรูปสลิปแล้วลองใหม่" }, { status: 413 });
+  }
+
+  const origin = new URL(request.url).origin;
+  if (payload.origin !== origin) {
+    return Response.json({ error: "ไม่อนุญาตให้สร้าง PDF จากเว็บไซต์อื่น" }, { status: 403 });
+  }
+  const baseFilename = String(payload.filename || "booking").slice(0, 160)
+    .replace(/[^\p{L}\p{M}\p{N}._-]+/gu, "-").replace(/^-+|-+$/g, "");
+  const filename = /\.pdf$/i.test(baseFilename) ? baseFilename : `${baseFilename || "booking"}.pdf`;
+  const key = createHash("sha256").update(origin).update("\0").update(String(auth.user.id || auth.user.username))
+    .update("\0").update(html).digest("hex");
+  if (latestPdf?.key === key && Date.now() < latestPdf.expires) {
+    return pdfResponse(latestPdf.buffer, filename);
+  }
+
   let browser;
-  let page;
+  let stage = "launch";
   try {
-    const blockedCrossSite = rejectCrossSiteRequest(request);
-    if (blockedCrossSite) return blockedCrossSite;
-
-    const auth = requireApiPermission({
-      request,
-      permission: "bookings.view",
-      deniedMessage: "ไม่มีสิทธิ์สร้าง PDF ใบจอง",
-    });
-    if (auth.response) return auth.response;
-
-    const limited = rateLimit({
-      key: `vector-pdf:${auth.user?.id || auth.user?.username}:${getClientIp(request)}`,
-      limit: 20,
-      windowMs: 10 * 60 * 1000,
-      message: "สร้าง PDF บ่อยเกินไป กรุณารอสักครู่แล้วลองใหม่",
-    });
-    if (limited) return limited;
-
-    const payload = await request.json();
-    const html = String(payload?.html || "");
-    const suppliedOrigin = String(payload?.origin || "");
-    const filename = sanitizeFilename(payload?.filename);
-
-    if (!html || html.length < 100) {
-      return Response.json(
-        { error: "ไม่พบข้อมูลเอกสารสำหรับสร้าง PDF" },
-        { status: 400 }
-      );
-    }
-
-    if (html.length > 4_000_000) {
-      return Response.json(
-        {
-          error:
-            "ข้อมูลเอกสารมีขนาดใหญ่เกินไป กรุณาลดขนาดรูปสลิปแล้วลองใหม่",
-        },
-        { status: 413 }
-      );
-    }
-
-    const requestOrigin = new URL(request.url).origin;
-
-    let documentOrigin;
-
-    try {
-      documentOrigin = new URL(suppliedOrigin).origin;
-    } catch {
-      return Response.json(
-        { error: "ที่อยู่เว็บไซต์สำหรับสร้าง PDF ไม่ถูกต้อง" },
-        { status: 400 }
-      );
-    }
-
-    const requestHost =
-      request.headers.get("host") || "";
-
-    const documentHost =
-      new URL(documentOrigin).host;
-
-    if (
-      documentOrigin !== requestOrigin &&
-      documentHost !== requestHost
-    ) {
-      return Response.json(
-        { error: "ไม่อนุญาตให้สร้าง PDF จากเว็บไซต์อื่น" },
-        { status: 403 }
-      );
-    }
-
-    const serverCacheKey = createHash("sha256")
-      .update(filename)
-      .update("\u0000")
-      .update(html)
-      .digest("hex");
-
-    if (
-      latestPdfCache?.key === serverCacheKey &&
-      Date.now() - latestPdfCache.createdAt <
-        PDF_CACHE_TTL_MS &&
-      latestPdfCache.buffer?.length > 0
-    ) {
-      return createPdfResponse(
-        latestPdfCache.buffer,
-        filename
-      );
-    }
-
-    browser = await launchBrowser(requestOrigin);
-
-    page = await browser.newPage();
-
-    page.setDefaultNavigationTimeout(30_000);
-    page.setDefaultTimeout(30_000);
-
-    await page.setCacheEnabled(true);
+    browser = await launchPdfBrowser(viewport);
+    stage = "load";
+    const page = await browser.newPage();
+    await page.setJavaScriptEnabled(false);
     await page.setRequestInterception(true);
-
-    page.on("request", (resourceRequest) => {
-      const resourceUrl = resourceRequest.url();
-
-      if (
-        resourceUrl.startsWith("data:") ||
-        resourceUrl.startsWith("about:")
-      ) {
-        resourceRequest.continue().catch(() => {});
-        return;
-      }
-
+    page.on("request", (resource) => {
+      let allowed = false;
       try {
-        const parsedUrl = new URL(resourceUrl);
-
-        const allowed =
-          parsedUrl.origin === documentOrigin ||
-          parsedUrl.hostname === "fonts.googleapis.com" ||
-          parsedUrl.hostname === "fonts.gstatic.com";
-
-        if (allowed) {
-          resourceRequest.continue().catch(() => {});
-        } else {
-          resourceRequest.abort().catch(() => {});
-        }
+        allowed = allowResource(resource, origin);
       } catch {
-        resourceRequest.abort().catch(() => {});
+        // Ignore malformed resource URLs.
       }
+      void (allowed ? resource.continue() : resource.abort()).catch(() => {});
     });
-
     await page.emulateMediaType("screen");
-
-    await page.setContent(html, {
-      waitUntil: "load",
-      timeout: 30_000,
-    });
-
-    await page.evaluate(async () => {
-      if (document.fonts?.ready) {
-        await document.fonts.ready;
-      }
-
-      const pendingImages = Array.from(
-        document.querySelectorAll("img")
-      ).filter((image) => !image.complete);
-
-      await Promise.allSettled(
-        pendingImages.map(
-          (image) =>
-            new Promise((resolve) => {
-              const timer = window.setTimeout(
-                resolve,
-                2500
-              );
-
-              const finish = () => {
-                window.clearTimeout(timer);
-                resolve();
-              };
-
-              image.addEventListener(
-                "load",
-                finish,
-                { once: true }
-              );
-
-              image.addEventListener(
-                "error",
-                finish,
-                { once: true }
-              );
-            })
-        )
-      );
-
-      await new Promise((resolve) =>
-        window.requestAnimationFrame(() =>
-          window.requestAnimationFrame(resolve)
-        )
-      );
-    });
-
-    const pdf = await page.pdf({
-      format: "A4",
-      printBackground: true,
-      preferCSSPageSize: true,
-      margin: {
-        top: "0",
-        right: "0",
-        bottom: "0",
-        left: "0",
-      },
-      timeout: 45_000,
-    });
-
-    const pdfBuffer = Buffer.from(pdf);
-
-    latestPdfCache = {
-      key: serverCacheKey,
-      buffer: pdfBuffer,
-      createdAt: Date.now(),
-    };
-
-    return createPdfResponse(
-      pdfBuffer,
-      filename
+    await page.setContent(await withThaiFont(html), { waitUntil: "load", timeout: 15_000 });
+    stage = "images";
+    const imagesLoaded = await page.evaluate(() =>
+      Array.from(document.images).every((image) => !image.getAttribute("src") || image.naturalWidth > 0)
     );
+    if (!imagesLoaded) throw new Error("PDF_IMAGE_LOAD");
+
+    stage = "print";
+    const pdf = await page.pdf({ format: "A4", printBackground: true, preferCSSPageSize: true, timeout: 20_000 });
+    const buffer = Buffer.from(pdf);
+    latestPdf = { key, buffer, expires: Date.now() + pdfCacheLifetime };
+    return pdfResponse(buffer, filename);
   } catch (error) {
-    const message =
-      error?.message ||
-      "ไม่สามารถสร้าง PDF แบบคมชัดได้";
-console.error(
-      "Vector PDF generation error:",
-      error
-    );
-
-    return Response.json(
-      { error: message },
-      { status: 500 }
-    );
+    console.error("BOOKING_PDF_FAILED", { stage, timeout: error?.name === "TimeoutError" });
+    return Response.json({ error: "ไม่สามารถสร้างไฟล์ PDF ได้ กรุณาลองใหม่", code: "BOOKING_PDF_FAILED" }, { status: 500 });
   } finally {
-    if (page) {
-      await page.close().catch(() => {});
-    }
-
-    if (browser) {
-      await browser.close().catch(() => {});
-    }
+    await browser?.close().catch(() => {});
   }
 }

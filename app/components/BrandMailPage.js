@@ -4,6 +4,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { getBrandChromeStyles } from "@/app/lib/brandThemes";
 
+const deliveryLabels = {
+  accepted: "ผู้ให้บริการรับอีเมลแล้ว",
+  delivered: "อีเมลถึงเซิร์ฟเวอร์ผู้รับแล้ว",
+  failed: "ส่งอีเมลไม่สำเร็จ",
+  bounced: "อีเมลตีกลับ",
+};
+
 const SESSION_TIMEOUT_MS = 30 * 60 * 1000;
 
 const BRAND_COPY = {
@@ -89,6 +96,7 @@ export default function BrandMailPage({ brandId }) {
   const [statusMessage, setStatusMessage] = useState("");
   const [isSending, setIsSending] = useState(false);
   const sendLockRef = useRef(false);
+  const resendAttemptRef = useRef(null);
   const mailActionLockRef = useRef(false);
 
   useEffect(() => {
@@ -209,6 +217,23 @@ export default function BrandMailPage({ brandId }) {
 
   const selectedEmail =
     emailHistory.find((item) => item.id === selectedEmailId) || null;
+  const selectedReceipt = selectedEmail?.receipt;
+  const [verifiedDelivery, setVerifiedDelivery] = useState(null);
+
+  useEffect(() => {
+    if (!selectedReceipt) return;
+    const controller = new AbortController();
+    fetch("/api/send-booking-email?brand=" + encodeURIComponent(brandId), {
+      cache: "no-store", signal: controller.signal, headers: { "x-email-receipt": selectedReceipt },
+    }).then(async (response) => {
+      if (!response.ok) return;
+      const result = await response.json();
+      if (!controller.signal.aborted) setVerifiedDelivery({ receipt: selectedReceipt, status: result.status });
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [brandId, selectedReceipt]);
+  const delivery = selectedReceipt && verifiedDelivery?.receipt === selectedReceipt
+    ? verifiedDelivery.status : selectedEmail?.status;
 
   const selectedCustomer = useMemo(
     () =>
@@ -236,7 +261,7 @@ export default function BrandMailPage({ brandId }) {
 
     return (
       emailHistory.find((item) => {
-        if (item.status !== "sent") return false;
+        if (!["sent", "accepted", "delivered"].includes(item.status)) return false;
         if (item.mailFingerprint) {
           return item.mailFingerprint === currentMailFingerprint;
         }
@@ -348,7 +373,6 @@ export default function BrandMailPage({ brandId }) {
     const nextTrash = mailTrash.filter((item) => item.id !== email.id);
     const restoredEmail = {
       ...email,
-      status: "sent",
       restoredAt: new Date().toISOString(),
     };
     delete restoredEmail.deletedFrom;
@@ -488,13 +512,15 @@ export default function BrandMailPage({ brandId }) {
           to: trimmedRecipient,
           subject: trimmedSubject,
           body: trimmedMessage,
+          ...(draft?.resendId && { resendId: draft.resendId }),
         }),
       });
       const result = await response.json().catch(() => ({}));
 
-      if (!response.ok) {
-        throw new Error(result?.error || "ส่งอีเมลไม่สำเร็จ");
+      if (!response.ok || result?.status !== "accepted" || !result.id) {
+        throw new Error(response.status === 401 ? "เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่" : result?.error || "ส่งอีเมลไม่สำเร็จ");
       }
+      if (draft?.resendId) resendAttemptRef.current = null;
 
       saveEmailHistory({
         id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
@@ -506,11 +532,12 @@ export default function BrandMailPage({ brandId }) {
         subject: trimmedSubject,
         body: trimmedMessage,
         sentAt: new Date().toISOString(),
-        status: "sent",
-        messageId: result?.id || "",
+        status: "accepted",
+        messageId: result.id,
+        receipt: result.receipt,
         pdfDriveLink: "",
       });
-      setStatusMessage("ส่งอีเมลเรียบร้อยแล้ว");
+      setStatusMessage(deliveryLabels.accepted);
       setIsComposerOpen(false);
     } catch (error) {
       setStatusMessage(error.message || "ส่งอีเมลไม่สำเร็จ");
@@ -528,10 +555,14 @@ export default function BrandMailPage({ brandId }) {
     setRecipient(email.recipient || email.email || "");
     setSubject(email.subject || brand.subject);
     setMessage(email.body || "");
+    if (resendAttemptRef.current?.emailId !== email.id) {
+      resendAttemptRef.current = { emailId: email.id, id: window.crypto.randomUUID() };
+    }
     await sendEmail({
       force: true,
       draft: {
         bookingNumber: email.bookingNumber || "",
+        resendId: resendAttemptRef.current.id,
         customerName: email.customerName || "",
         recipient: email.recipient || email.email || "",
         subject: email.subject || brand.subject,
@@ -922,7 +953,7 @@ export default function BrandMailPage({ brandId }) {
                 <div className="flex flex-wrap items-start justify-between gap-4 border-b border-zinc-200 pb-5">
                   <div className="min-w-0">
                     <p className="text-sm font-semibold text-zinc-500">
-                      เมลที่ส่งแล้ว
+                      {deliveryLabels[delivery] || "ประวัติการส่งอีเมล"}
                     </p>
                     <h2 className="mt-2 break-words text-2xl font-black">
                       {selectedEmail.subject}

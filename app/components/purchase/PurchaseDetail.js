@@ -30,23 +30,41 @@ function deliveryLabel(status, failure) {
 }
 
 function EmailLog({ data, busy, retry }) {
+  const [verified, setVerified] = useState({});
+  const [checking, setChecking] = useState("");
+  const check = async (job) => {
+    setChecking(job.id);
+    try {
+      const { brand, id } = data.document;
+      const response = await fetch("/api/purchase/" + brand + "/" + id + "/email-status/" + job.id, { cache: "no-store" });
+      const result = await response.json();
+      setVerified((current) => ({ ...current, [job.id]: response.ok ? result.status : "unavailable" }));
+    } catch {
+      setVerified((current) => ({ ...current, [job.id]: "unavailable" }));
+    } finally {
+      setChecking("");
+    }
+  };
   if (!data.mail.length) return null;
   return <section className={panel + " space-y-3"}>
     <h2 className="text-lg font-semibold">ประวัติการส่งอีเมลและการอนุมัติ</h2>
     <ul className="divide-y divide-zinc-100">
       {data.mail.map((job) => {
         const step = data.steps.find((entry) => entry.id === job.step_id);
+        const status = verified[job.id] === "unavailable" ? job.status : verified[job.id] || job.status;
         return <li key={job.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
           <div className="min-w-0 space-y-1">
             <p>{job.kind === "invite" ? "คำขออนุมัติ" : "แจ้งผลผู้เสนอ"} · รอบ {step?.round} ระดับ {step?.level}</p>
             <p className="break-all font-medium">{job.kind === "invite" ? step?.name : data.document.proposer} · {job.recipient}</p>
-            <p className={job.status === "failed" ? "text-red-800" : "text-zinc-600"}>
-              {deliveryLabel(job.status, job.failure)}
+            <p className={["failed", "bounced"].includes(status) ? "text-red-800" : "text-zinc-600"}>
+              {deliveryLabel(status, job.failure)}
               {job.sent_at ? ` · ส่งเมื่อ ${thaiDate(job.sent_at, true)}` : job.first_attempt_at ? ` · เริ่มส่ง ${thaiDate(job.first_attempt_at, true)}` : ""}
             </p>
+            {verified[job.id] === "unavailable" && <p>ไม่สามารถตรวจสอบสถานะล่าสุดได้ กรุณาลองใหม่</p>}
             {step && <p className="text-zinc-600">สถานะอนุมัติ <Status value={step.status} />{step.acted_at ? ` · ${thaiDate(step.acted_at, true)}` : ""}</p>}
             {step?.comment && <p className="whitespace-pre-wrap break-words">ความคิดเห็นผู้อนุมัติ {step.comment}</p>}
           </div>
+          {job.status === "sent" && <button className={button} disabled={Boolean(checking)} onClick={() => check(job)}>ตรวจสอบสถานะอีเมล</button>}
           {data.access.write && ["failed", "pending", "sending"].includes(job.status) &&
             <button className={button} disabled={busy} onClick={() => retry(job.id)}>ลองส่งอีกครั้ง</button>}
         </li>;

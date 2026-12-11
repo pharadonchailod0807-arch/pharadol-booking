@@ -1,276 +1,135 @@
+import { createHash } from "node:crypto";
 import { writeAuditLog } from "@/lib/audit-log";
+import { createSignedPayload, verifySignedPayload } from "@/lib/auth";
+import { readResendDelivery, sendResendEmail } from "@/lib/resend";
 import { requireApiPermission } from "@/lib/server-auth";
-import {
-  getClientIp,
-  normalizeBrand,
-  rateLimit,
-  rejectCrossSiteRequest,
-} from "@/lib/security";
-
-const RESEND_EMAIL_URL = "https://api.resend.com/emails";
+import { getClientIp, normalizeBrand, rateLimit, rejectCrossSiteRequest } from "@/lib/security";
 
 export const runtime = "nodejs";
 export const maxDuration = 30;
 
-const BRAND_SENDERS = {
-  pharadol: {
-    name: "Pharadol Production",
-    from: process.env.PHARADOL_EMAIL_FROM,
-    replyTo:
-      process.env.PHARADOL_EMAIL_REPLY_TO ||
-      "pharadol.production@gmail.com",
-  },
-  adisorn: {
-    name: "Adisorn Wedding Studio",
-    from: process.env.ADISORN_EMAIL_FROM,
-    replyTo:
-      process.env.ADISORN_EMAIL_REPLY_TO ||
-      "adisornweddingstudio@gmail.com",
-  },
-};
+const emailPattern = /^[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+$/;
+const requestIdPattern = /^[a-f0-9-]{36}$/i;
+const headers = { "Cache-Control": "private, no-store" };
+const reply = (body, status = 200) => Response.json(body, { status, headers });
+const maxEncodedAttachmentBytes = 4_000_000;
 
-const VALID_BRANDS = new Set(["pharadol", "adisorn"]);
-const MAX_RESEND_ATTACHMENT_BYTES = 24 * 1024 * 1024;
+const names = { pharadol: "Pharadol Production", adisorn: "Adisorn Wedding Studio" };
+const replyDefaults = { pharadol: "pharadol.production@gmail.com", adisorn: "adisornweddingstudio@gmail.com" };
 
-const escapeHtml = (value) =>
-  String(value || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+function emailSettings(brand) {
+  const prefix = brand.toUpperCase();
+  const raw = process.env[prefix + "_EMAIL_FROM"]?.trim() || "";
+  const address = raw.match(/^[^<>\r\n]+<([^<>\r\n]+)>$/)?.[1]?.trim();
+  const from = emailPattern.test(raw) ? `${names[brand]} <${raw}>` : emailPattern.test(address || "") ? raw : "";
+  const replyTo = process.env[prefix + "_EMAIL_REPLY_TO"]?.trim() || replyDefaults[brand];
+  const preview = process.env.VERCEL_ENV === "preview";
+  const testEmail = process.env.BOOKING_TEST_EMAIL?.trim();
+  const key = preview ? process.env.BOOKING_TEST_RESEND_API_KEY : process.env.RESEND_API_KEY;
+  return { from, replyTo, key, testEmail: preview ? testEmail : undefined, preview };
+}
 
-const textToHtml = (text) =>
-  `<div style="font-family: Arial, sans-serif; line-height: 1.8; color: #18181b; white-space: normal;">${escapeHtml(
-    text
-  ).replace(/\n/g, "<br />")}</div>`;
+function authorize(request, brand) {
+  return requireApiPermission({ request, brandId: brand, permission: "email.send",
+    deniedMessage: "ไม่มีสิทธิ์ส่งอีเมลของแบรนด์นี้" });
+}
 
-const EMAIL_PATTERN = /^[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+$/;
+export async function GET(request) {
+  const params = request.nextUrl.searchParams;
+  const brand = normalizeBrand(params.get("brand"));
+  const auth = authorize(request, brand);
+  if (auth.response) return auth.response;
 
-const getReadableErrorMessage = (value, fallback) => {
-  if (!value) return fallback;
-  if (typeof value === "string") return value;
-  if (typeof value?.message === "string") return value.message;
-  if (typeof value?.error === "string") return value.error;
-  if (typeof value?.name === "string") return value.name;
-
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return fallback;
-  }
-};
-
-const getEmailFromValue = (value) => {
-  const emailMatch = String(value || "").match(/[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+/);
-  return emailMatch?.[0] || "";
-};
-
-const formatSenderFrom = (rawFrom, senderName) => {
-  const trimmedFrom = String(rawFrom || "").trim();
-
-  if (!trimmedFrom) return "";
-
-  if (/^[^<>]+<[^<>@]+@[^<>@]+\.[^<>@]+>$/.test(trimmedFrom)) {
-    return trimmedFrom;
+  const receipt = verifySignedPayload(request.headers.get("x-email-receipt") || "");
+  if (receipt?.type !== "resend-booking-receipt" || receipt.brand !== brand ||
+      receipt.actor !== (auth.user.id || auth.user.username)) {
+    return reply({ error: "ไม่พบใบยืนยันการรับอีเมล" }, 404);
   }
 
-  if (EMAIL_PATTERN.test(trimmedFrom)) {
-    return `${senderName} <${trimmedFrom}>`;
-  }
-
-  const extractedEmail = getEmailFromValue(trimmedFrom);
-  if (extractedEmail) {
-    return `${senderName} <${extractedEmail}>`;
-  }
-
-  return "";
-};
-
-const estimateBase64Bytes = (value) =>
-  Math.floor((String(value || "").replace(/\s/g, "").length * 3) / 4);
+  const limited = rateLimit({ key: `email-status:${brand}:${auth.user.id}`, limit: 30 });
+  if (limited) return limited;
+  const { key, preview } = emailSettings(brand);
+  const delivery = await readResendDelivery((!preview && process.env.RESEND_STATUS_API_KEY) || key, receipt.id);
+  return reply({ status: delivery || "accepted" });
+}
 
 export async function POST(request) {
-  const blockedCrossSite = rejectCrossSiteRequest(request);
-  if (blockedCrossSite) return blockedCrossSite;
+  const blocked = rejectCrossSiteRequest(request);
+  if (blocked) return blocked;
+  if (Number(request.headers.get("content-length") || 0) > 4_400_000) {
+    return reply({ error: "ไฟล์แนบมีขนาดใหญ่เกินไป กรุณาลดขนาดไฟล์" }, 413);
+  }
 
   const payload = await request.json().catch(() => null);
   const brand = normalizeBrand(payload?.brand || payload?.brandId);
-  const expectedBrandId = normalizeBrand(payload?.expectedBrandId || brand);
-  const sender = BRAND_SENDERS[brand];
+  const auth = authorize(request, brand);
+  if (auth.response) return auth.response;
+  if (normalizeBrand(payload?.expectedBrandId || brand) !== brand) {
+    return reply({ error: "แบรนด์ของอีเมลไม่ตรงกับแบรนด์ที่กำลังใช้งาน" }, 403);
+  }
+
+  const actor = auth.user.id || auth.user.username;
+  const limited = rateLimit({ key: `send-booking-email:${brand}:${actor}:${getClientIp(request)}`,
+    limit: 10, windowMs: 600_000, message: "ส่งอีเมลบ่อยเกินไป กรุณารอสักครู่แล้วลองใหม่" });
+  if (limited) return limited;
+
   const to = String(payload?.to || "").trim();
   const subject = String(payload?.subject || "").trim();
   const body = String(payload?.body || "").trim();
-  const attachments = Array.isArray(payload?.attachments)
-    ? payload.attachments
-        .map((attachment) => ({
-          filename: String(attachment?.filename || "").trim(),
-          content: String(attachment?.content || "").trim(),
-        }))
-        .filter((attachment) => attachment.filename && attachment.content)
+  if (!emailPattern.test(to)) return reply({ error: "อีเมลลูกค้าไม่ถูกต้อง" }, 400);
+  if (!subject || !body) return reply({ error: "หัวข้อหรือเนื้อหาอีเมลไม่ครบถ้วน" }, 400);
+
+  const attachments = Array.isArray(payload.attachments)
+    ? payload.attachments.map((attachment) => ({
+      filename: String(attachment?.filename || "").trim(),
+      content: String(attachment?.content || "").trim(),
+    }))
     : [];
-
-  if (!VALID_BRANDS.has(brand) || !sender) {
-    return Response.json({ error: "ไม่พบแบรนด์สำหรับส่งอีเมล" }, { status: 400 });
+  if (attachments.reduce((sum, attachment) => sum + attachment.content.length, 0) > maxEncodedAttachmentBytes) {
+    return reply({ error: "ไฟล์แนบมีขนาดใหญ่เกินไป กรุณาลดขนาดไฟล์" }, 413);
+  }
+  if (attachments.some(({ filename, content }) => !filename || !content || !/^[A-Za-z0-9+/]+={0,2}$/.test(content))) {
+    return reply({ error: "รูปแบบไฟล์แนบไม่ถูกต้อง" }, 400);
   }
 
-  const auth = requireApiPermission({
-    request,
-    permission: "email.send",
-    brandId: brand,
-    missingBrandMessage: "ไม่พบแบรนด์สำหรับส่งอีเมล",
-    deniedMessage: "ไม่มีสิทธิ์ส่งอีเมลของแบรนด์นี้",
-  });
-  if (auth.response) return auth.response;
-
-  const apiKey = process.env.RESEND_API_KEY;
-
-  if (!apiKey) {
-    return Response.json(
-      {
-        error:
-          "ยังไม่ได้ตั้งค่า RESEND_API_KEY ใน .env.local จึงยังส่งอีเมลจากระบบไม่ได้",
-      },
-      { status: 500 }
-    );
+  const { from, replyTo, key, testEmail, preview } = emailSettings(brand);
+  if (!key || !from || !emailPattern.test(replyTo) || (preview && !emailPattern.test(testEmail || ""))) {
+    console.error("BOOKING_EMAIL_CONFIGURATION", { brand });
+    return reply({ error: "ระบบส่งอีเมลยังไม่พร้อม กรุณาติดต่อผู้ดูแลระบบ" }, 503);
+  }
+  if (payload.resendId && !requestIdPattern.test(payload.resendId)) {
+    return reply({ error: "ข้อมูลการส่งอีเมลไม่ถูกต้อง" }, 400);
   }
 
-  const limited = rateLimit({
-    key: `send-booking-email:${brand}:${auth.user?.id || auth.user?.username}:${getClientIp(request)}`,
-    limit: 10,
-    windowMs: 10 * 60 * 1000,
-    message: "ส่งอีเมลบ่อยเกินไป กรุณารอสักครู่แล้วลองใหม่",
-  });
-  if (limited) return limited;
-
-  if (brand !== expectedBrandId) {
-    return Response.json(
-      { error: "แบรนด์ของอีเมลไม่ตรงกับแบรนด์ที่กำลังใช้งาน" },
-      { status: 403 }
-    );
-  }
-
-  if (!sender.from) {
-    return Response.json(
-      {
-        error: `ยังไม่ได้ตั้งค่า ${
-          brand === "pharadol" ? "PHARADOL_EMAIL_FROM" : "ADISORN_EMAIL_FROM"
-        } ใน .env.local`,
-      },
-      { status: 500 }
-    );
-  }
-
-  if (!to || !to.includes("@")) {
-    return Response.json(
-      { error: "อีเมลลูกค้าไม่ถูกต้อง" },
-      { status: 400 }
-    );
-  }
-
-  if (!subject || !body) {
-    return Response.json(
-      { error: "หัวข้อหรือเนื้อหาอีเมลไม่ครบถ้วน" },
-      { status: 400 }
-    );
-  }
-
-  const from = formatSenderFrom(sender.from, sender.name);
-  if (!from) {
-    return Response.json(
-      {
-        error:
-          "รูปแบบอีเมลผู้ส่งไม่ถูกต้อง ให้ตั้งค่าเป็น email@example.com หรือ Name <email@example.com>",
-      },
-      { status: 500 }
-    );
-  }
-
-  const attachmentBytes = attachments.reduce(
-    (total, attachment) => total + estimateBase64Bytes(attachment.content),
-    0
-  );
-
-  if (attachmentBytes > MAX_RESEND_ATTACHMENT_BYTES) {
-    return Response.json(
-      {
-        error:
-          "ไฟล์แนบมีขนาดใหญ่เกินไปสำหรับส่งอีเมล กรุณาลดขนาดไฟล์หรือส่งลิงก์ดาวน์โหลดแทน",
-      },
-      { status: 413 }
-    );
-  }
-
-  let resendResponse;
-
-  try {
-    resendResponse = await fetch(RESEND_EMAIL_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        from,
-        to: [to],
-        subject,
-        text: body,
-        html: textToHtml(body),
-        headers: {
-          "BIMI-Selector":
-            brand === "adisorn"
-              ? "v=BIMI1; s=adisorn;"
-              : "v=BIMI1; s=pharadol;",
-        },
-        reply_to: sender.replyTo,
-        ...(attachments.length > 0 ? { attachments } : {}),
-      }),
-    });
-  } catch (error) {
-    console.error("Resend email network error:", error?.message || "unknown error");
-
-    return Response.json(
-      {
-        error:
-          "เชื่อมต่อระบบส่งอีเมลไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตหรือ Resend แล้วลองใหม่",
-      },
-      { status: 502 }
-    );
-  }
-
-  const result = await resendResponse.json().catch(() => ({}));
-
-  if (!resendResponse.ok) {
-    await writeAuditLog({
-      request,
-      user: auth.user,
-      brand,
-      action: "EMAIL_SENT",
-      resourceType: "booking_email",
-      result: "failure",
-      metadata: { status: resendResponse.status },
-    });
-    return Response.json(
-      {
-        error:
-          getReadableErrorMessage(
-            result?.message || result?.error || result,
-            "ส่งอีเมลไม่สำเร็จ กรุณาตรวจสอบ Resend API key และ sender domain"
-          ),
-      },
-      { status: resendResponse.status }
-    );
-  }
-
+  const html = body.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;").replace(/\n/g, "<br />");
+  const message = {
+    from, to: [testEmail || to], subject, text: body,
+    html: `<div style="font-family:Arial,sans-serif;line-height:1.8;color:#18181b">${html}</div>`,
+    headers: { "BIMI-Selector": `v=BIMI1; s=${brand};` },
+    reply_to: replyTo,
+    ...(attachments.length ? { attachments } : {}),
+  };
+  const keyHash = createHash("sha256").update(JSON.stringify([brand, actor, payload.resendId || "", message])).digest("hex");
+  const sent = await sendResendEmail(key, message, "booking-email/" + keyHash);
   await writeAuditLog({
-    request,
-    user: auth.user,
-    brand,
-    action: "EMAIL_SENT",
-    resourceType: "booking_email",
-    resourceId: result.id || "",
-    result: "success",
+    request, user: auth.user, brand, action: "EMAIL_SENT", resourceType: "booking_email",
+    resourceId: sent.provider || "", result: sent.provider ? "success" : "failure",
+    metadata: { provider: "resend", status: sent.provider ? "accepted" : "failed", failure: sent.failure },
   });
 
-  return Response.json({ id: result.id || null, ok: true });
+  if (!sent.provider) {
+    if (sent.failure === "resend_429" || sent.failure === "resend_409") {
+      return reply({ error: "ระบบส่งอีเมลกำลังประมวลผล กรุณารอสักครู่แล้วลองใหม่" }, 429);
+    }
+    const uncertain = ["connection", "invalid_response"].includes(sent.failure) || sent.failure.startsWith("resend_5");
+    return reply({
+      error: uncertain ? "ยังไม่ได้รับการยืนยันจากระบบส่งอีเมล กรุณาลองส่งข้อความเดิมอีกครั้ง"
+        : "ไม่สามารถส่งอีเมลได้ กรุณาตรวจสอบที่อยู่ผู้รับแล้วลองอีกครั้ง",
+      status: uncertain ? "unknown" : "failed",
+    }, 502);
+  }
+
+  const receipt = createSignedPayload({ type: "resend-booking-receipt", brand, actor, id: sent.provider }, 90 * 86_400);
+  return reply({ id: sent.provider, ok: true, status: "accepted", receipt });
 }

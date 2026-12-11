@@ -1,4 +1,5 @@
 import http from "node:http";
+import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
 export async function migratePurchase(pool, { legacy = false } = {}) {
@@ -89,6 +90,7 @@ export async function startPurchaseStub(pool) {
   const mail = new Map();
   const files = new Map();
   let failure = false;
+  let emptyAcceptance = false;
   const server = http.createServer(async (request, response) => {
     const url = new URL(request.url, "http://127.0.0.1");
     const json = (payload, status = 200) => {
@@ -97,13 +99,19 @@ export async function startPurchaseStub(pool) {
     };
     if (request.headers.authorization !== "Bearer local-purchase-only") return json({ error: "unauthorized" }, 401);
     try {
+      if (url.pathname.startsWith("/fixture/resend/")) {
+        const id = url.pathname.split("/").at(-1);
+        const record = [...mail.values()].find((item) => item.id === id);
+        return record ? json({ id, last_event: record.event || "delivered" }) : json({}, 404);
+      }
       if (url.pathname === "/fixture/resend") {
+        if (emptyAcceptance) { emptyAcceptance = false; return json({}); }
         if (failure) { failure = false; return json({ name: "internal_server_error" }, 503); }
         const key = request.headers["idempotency-key"];
         const body = JSON.parse(await requestBytes(request));
         const existing = mail.get(key);
         if (existing && JSON.stringify(existing.body) !== JSON.stringify(body)) return json({ name: "idempotency_conflict" }, 409);
-        if (!existing) mail.set(key, { body, id: "mail-" + (mail.size + 1) });
+        if (!existing) mail.set(key, { body, id: randomUUID() });
         return json({ id: mail.get(key).id });
       }
       if (url.pathname.startsWith("/storage/v1/object")) {
@@ -152,6 +160,7 @@ export async function startPurchaseStub(pool) {
     url: `http://127.0.0.1:${server.address().port}`,
     mail,
     failNextEmail() { failure = true; },
+    emptyNextAcceptance() { emptyAcceptance = true; },
     close: () => new Promise((resolve) => server.close(resolve)),
   };
 }

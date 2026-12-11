@@ -1,6 +1,6 @@
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
-import { AUTH_SESSION_COOKIE, verifySessionToken } from "@/lib/auth";
+import { readSession } from "@/lib/auth";
 import { equipmentPermissions } from "@/lib/equipment/access";
 import EquipmentManager from "./EquipmentManager";
 import { assertEquipmentAuthConfig } from "@/lib/equipment/server";
@@ -8,10 +8,9 @@ import { equipmentSessionRevoked } from "@/lib/equipment/session";
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Equipment | Pharadol Production" };
 export default async function EquipmentPage() {
-  const cookieStore = await cookies(),
-    user = verifySessionToken(
-      cookieStore.get(AUTH_SESSION_COOKIE)?.value || "",
-    );
+  const cookieStore = await cookies();
+  const session = readSession(cookieStore);
+  const user = session?.user;
   if (!user || user.active === false)
     redirect("/login?next=/pharadol/equipment");
   try {
@@ -26,7 +25,7 @@ export default async function EquipmentPage() {
   }
   if (
     await equipmentSessionRevoked(
-      cookieStore.get(AUTH_SESSION_COOKIE)?.value || "",
+      cookieStore,
       user.id,
     )
   )

@@ -6,6 +6,8 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { purchaseAccess } from "@/lib/purchase/access";
 import { equipmentPermissions } from "@/lib/equipment/access";
+import { canAccessBrand } from "@/lib/rbac";
+import { getBookingSession, logoutBookingSession, watchBookingSession } from "@/app/lib/bookingSession";
 import { getBrandTheme } from "@/app/lib/brandThemes";
 import {
   CUSTOMER_REQUESTS_EVENT,
@@ -20,8 +22,6 @@ import {
   SIDEBAR_COUNTS_EVENT,
 } from "@/app/lib/sidebarCounts";
 
-const SESSION_TIMEOUT_MS = 30 * 60 * 1000;
-const SERVER_SESSION_RECHECK_MS = 30 * 1000;
 const SERVER_SESSION_TIMEOUT_MS = 10 * 1000;
 const SIDEBAR_REMOTE_CACHE_TTL_MS = 30 * 1000;
 const sidebarRemoteCountsCache = new Map();
@@ -31,7 +31,6 @@ const AUTH_SESSION_STORAGE_KEYS = [
   "lastActivity",
   "activeBrand",
 ];
-const INVALID_SESSION_STATUSES = new Set([401, 403]);
 
 const isAdminRole = (role) => role === "ADMIN" || role === "super_admin";
 
@@ -42,19 +41,6 @@ const normalizeBrandList = (brands = []) =>
 
 const clearStoredClientSession = () => {
   AUTH_SESSION_STORAGE_KEYS.forEach((key) => sessionStorage.removeItem(key));
-};
-
-const getStoredLastActivity = () => {
-  const storedValue = Number(sessionStorage.getItem("lastActivity"));
-  return Number.isFinite(storedValue) ? storedValue : Date.now();
-};
-
-const createSessionError = (message, status, code = "AUTH_CHECK_FAILED") => {
-  const error = new Error(message);
-  error.status = status;
-  error.code = code;
-  error.isInvalidSession = INVALID_SESSION_STATUSES.has(status);
-  return error;
 };
 
 const getRouteDeniedFallback = (currentUser, brandId) => {
@@ -452,9 +438,10 @@ const BrandSidebar = ({ brandId, onNavigate }) => {
 
   const logout = async () => {
     try {
-      await fetch("/api/auth/logout", { method: "POST", cache: "no-store" });
+      await logoutBookingSession();
     } catch {
-      // Continue with client-side logout even if the network request fails.
+      window.alert("ออกจากระบบไม่สำเร็จ กรุณาลองใหม่");
+      return;
     }
     clearStoredClientSession();
     window.location.replace("/login");
@@ -626,238 +613,59 @@ export default function BrandAppShell({ brandId, children }) {
   const [authStatus, setAuthStatus] = useState("checking");
   const [authError, setAuthError] = useState("");
   const [authRetryKey, setAuthRetryKey] = useState(0);
-  const authStatusRef = useRef("checking");
-  const verifyRequestRef = useRef(0);
-  const lastServerSessionCheckRef = useRef(0);
-
-  const setVerifiedStatus = useCallback((nextStatus) => {
-    authStatusRef.current = nextStatus;
-    setAuthStatus(nextStatus);
-  }, []);
-
   useEffect(() => {
     installSidebarCountsStorageBridge();
-    const requestId = verifyRequestRef.current + 1;
-    verifyRequestRef.current = requestId;
-    const abortController = new AbortController();
-    let serverSessionTimeoutId = 0;
-    let serverSessionTimedOut = false;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let stopWatching;
+    const timeout = window.setTimeout(() => controller.abort(), SERVER_SESSION_TIMEOUT_MS);
 
-    const isLatestRequest = () => verifyRequestRef.current === requestId;
-    const isCurrentRequest = () =>
-      isLatestRequest() && !abortController.signal.aborted;
-
-    const denyAccess = () => {
-      if (!isCurrentRequest()) return;
-      setVerifiedStatus("denied");
-      setAuthError("");
-      clearStoredClientSession();
-      window.location.replace(`/login?next=${encodeURIComponent(pathname)}`);
-    };
-
-    const denyRouteAccess = (currentUser) => {
-      if (!isCurrentRequest()) return;
-      setVerifiedStatus("denied");
-      setAuthError("");
-      window.location.replace(getRouteDeniedFallback(currentUser, brandId));
-    };
-
-    const equipmentEntry = brandId === "pharadol" && pathname === "/pharadol/equipment";
-    const checkAccess = (currentUser, activeBrand) => {
-      const loggedIn = sessionStorage.getItem("loggedIn") === "true";
-      const lastActivity = getStoredLastActivity();
-      const sessionExpired = Date.now() - lastActivity > SESSION_TIMEOUT_MS;
-      const normalizedBrands = normalizeBrandList(currentUser?.brands);
-      const accountIsActive = currentUser?.active !== false;
-      const accountIsAdmin = isAdminRole(currentUser?.role);
-      const hasBrandAccess = normalizedBrands.includes(brandId);
-      const equipmentAllowed = equipmentEntry && equipmentPermissions(currentUser).read;
-      const brandIsCorrect = equipmentAllowed ||
-        (activeBrand === brandId && (accountIsAdmin || hasBrandAccess));
-
-      if (
-        !loggedIn ||
-        !currentUser ||
-        !accountIsActive ||
-        sessionExpired
-      ) {
-        return { allowed: false, reason: "invalid-session" };
+    const applySession = (session) => {
+      if (!session) {
+        clearStoredClientSession();
+        setAuthStatus("denied");
+        const next = window.location.pathname + window.location.search;
+        window.location.replace("/login?reason=expired&next=" + encodeURIComponent(next));
+        return false;
       }
 
-      if (!brandIsCorrect) {
-        return { allowed: false, reason: "route-denied" };
+      const { user } = session;
+      const equipmentEntry = brandId === "pharadol" && pathname === "/pharadol/equipment";
+      if (!canAccessBrand(user, brandId) && !(equipmentEntry && equipmentPermissions(user).read)) {
+        setAuthStatus("denied");
+        window.location.replace(getRouteDeniedFallback(user, brandId));
+        return false;
       }
 
-      if (equipmentAllowed) sessionStorage.setItem("activeBrand", brandId);
-      sessionStorage.setItem("lastActivity", String(Date.now()));
-      return { allowed: true };
-    };
-
-    const allowAccess = () => {
-      if (!isCurrentRequest()) return;
-      setAuthError("");
-      setVerifiedStatus("allowed");
-    };
-
-    const restoreServerSession = async () => {
-      window.clearTimeout(serverSessionTimeoutId);
-      serverSessionTimedOut = false;
-      serverSessionTimeoutId = window.setTimeout(() => {
-        serverSessionTimedOut = true;
-        abortController.abort();
-      }, SERVER_SESSION_TIMEOUT_MS);
-
-      let response;
-      try {
-        response = await fetch("/api/auth/session", {
-          cache: "no-store",
-          signal: abortController.signal,
-        });
-      } finally {
-        window.clearTimeout(serverSessionTimeoutId);
-        serverSessionTimeoutId = 0;
-      }
-
-      const result = await response.json().catch(() => {
-        throw createSessionError(
-          "Cannot parse session response",
-          0,
-          "AUTH_SESSION_PARSE_ERROR"
-        );
-      });
-
-      if (!response.ok) {
-        throw createSessionError(
-          "No active server session",
-          response.status,
-          INVALID_SESSION_STATUSES.has(response.status)
-            ? "AUTH_INVALID"
-            : "AUTH_SERVER_ERROR"
-        );
-      }
-
-      if (!result?.success || !result.user) {
-        throw createSessionError(
-          "Malformed session response",
-          response.status,
-          "AUTH_SESSION_MALFORMED"
-        );
-      }
-
-      const accountIsAdmin = isAdminRole(result.user.role);
-      const nextActiveBrand = accountIsAdmin || (equipmentEntry && equipmentPermissions(result.user).read)
-        ? brandId : result.activeBrand;
-
-      if (!isCurrentRequest()) return null;
-
-      if (Array.isArray(result.users)) {
-        localStorage.setItem("central_admin_users", JSON.stringify(result.users));
-      }
-
-      clearStoredClientSession();
       sessionStorage.setItem("loggedIn", "true");
-      sessionStorage.setItem("currentUser", JSON.stringify(result.user));
+      sessionStorage.setItem("currentUser", JSON.stringify(user));
       sessionStorage.setItem("lastActivity", String(Date.now()));
-      sessionStorage.setItem("activeBrand", nextActiveBrand);
-      lastServerSessionCheckRef.current = Date.now();
-      return {
-        currentUser: result.user,
-        activeBrand: nextActiveBrand,
-      };
+      sessionStorage.setItem("activeBrand", brandId);
+      setAuthStatus("allowed");
+      setAuthError("");
+      return true;
     };
 
-    const verifyAccess = async () => {
-      try {
-        const currentUser = safeGetObject("currentUser", {
-          storage: "session",
-          maxBytes: 64 * 1024,
-        });
-        const activeBrand = sessionStorage.getItem("activeBrand");
-        const localAccess = checkAccess(currentUser, activeBrand);
-
-        if (localAccess.allowed) {
-          allowAccess();
-          const serverSessionIsFresh =
-            Date.now() - lastServerSessionCheckRef.current <
-            SERVER_SESSION_RECHECK_MS;
-
-          if (serverSessionIsFresh) {
-            return;
-          }
-
-          const restoredSession = await restoreServerSession();
-          if (!restoredSession || !isCurrentRequest()) return;
-
-          const restoredAccess = checkAccess(
-            restoredSession.currentUser,
-            restoredSession.activeBrand
-          );
-
-          if (restoredAccess.allowed) {
-            allowAccess();
-          } else if (restoredAccess.reason === "route-denied") {
-            denyRouteAccess(restoredSession.currentUser);
-          } else {
-            denyAccess();
-          }
-          return;
-        }
-
-        if (authStatusRef.current !== "allowed") {
-          setVerifiedStatus("checking");
-        }
-
-        const restoredSession = await restoreServerSession();
-        if (!isCurrentRequest()) return;
-
-        const restoredAccess = checkAccess(
-          restoredSession.currentUser,
-          restoredSession.activeBrand
-        );
-
-        if (restoredAccess.allowed) {
-          allowAccess();
-        } else if (restoredAccess.reason === "route-denied") {
-          denyRouteAccess(restoredSession.currentUser);
-        } else {
-          denyAccess();
-        }
-      } catch (error) {
-        if (!isLatestRequest()) return;
-
-        if (error?.name === "AbortError") {
-          if (!serverSessionTimedOut) return;
-
-          setAuthError(
-            "ไม่สามารถตรวจสอบเซสชันได้ กรุณาลองอีกครั้ง"
-          );
-          if (authStatusRef.current !== "allowed") {
-            setVerifiedStatus("error");
-          }
-          return;
-        }
-
-        if (error?.isInvalidSession) {
-          denyAccess();
-          return;
-        }
-
-        setAuthError(
-          "ไม่สามารถตรวจสอบ session จากเซิร์ฟเวอร์ได้ กรุณาลองใหม่อีกครั้ง"
-        );
-        if (authStatusRef.current !== "allowed") {
-          setVerifiedStatus("error");
-        }
+    let disposed = false;
+    getBookingSession(signal).then((session) => {
+      if (!signal.aborted && applySession(session)) {
+        stopWatching = watchBookingSession(session, (nextSession) => {
+          if (!applySession(nextSession)) stopWatching?.();
+        }, signal);
       }
-    };
-
-    verifyAccess();
+    }).catch(() => {
+      if (disposed) return;
+      setAuthError("ไม่สามารถตรวจสอบเซสชันได้ กรุณาลองอีกครั้ง");
+      setAuthStatus("error");
+    }).finally(() => window.clearTimeout(timeout));
 
     return () => {
-      window.clearTimeout(serverSessionTimeoutId);
-      abortController.abort();
+      disposed = true;
+      controller.abort();
+      window.clearTimeout(timeout);
+      stopWatching?.();
     };
-  }, [brandId, pathname, authRetryKey, setVerifiedStatus]);
+  }, [brandId, pathname, authRetryKey]);
 
   if (authStatus !== "allowed") {
     return (
@@ -876,7 +684,7 @@ export default function BrandAppShell({ brandId, children }) {
               type="button"
               onClick={() => {
                 setAuthError("");
-                setVerifiedStatus("checking");
+                setAuthStatus("checking");
                 setAuthRetryKey((current) => current + 1);
               }}
               className="rounded-xl border px-4 py-2 text-sm font-bold transition hover:bg-white/40"

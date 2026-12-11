@@ -5,7 +5,6 @@ import { getSessionUserFromRequest, getActorName } from "@/lib/server-auth";
 import { rejectCrossSiteRequest, rateLimit } from "@/lib/security";
 import { equipmentPermissions } from "./access";
 import { EquipmentError, inventoryParams } from "./validation";
-import { AUTH_SESSION_COOKIE } from "@/lib/auth";
 import { equipmentSessionRevoked } from "./session";
 export function assertEquipmentAuthConfig() {
   if (!process.env.AUTH_SECRET || process.env.AUTH_SECRET.length < 32)
@@ -36,7 +35,7 @@ export async function authorizeEquipment(
   assertEquipmentAuthConfig();
   if (
     await equipmentSessionRevoked(
-      request.cookies.get(AUTH_SESSION_COOKIE)?.value || "",
+      request.cookies,
       user.id,
     )
   )
