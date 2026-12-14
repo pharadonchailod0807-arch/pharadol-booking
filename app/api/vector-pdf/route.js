@@ -12,8 +12,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-let cachedChromiumPath = "";
-let chromiumDownloadPromise = null;
+let chromiumPathPromise;
 let latestPdfCache = null;
 
 const PDF_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -30,12 +29,19 @@ const sanitizeFilename = (value) => {
 };
 
 const createPdfResponse = (pdfBuffer, filename) =>
-  new Response(pdfBuffer, {
+  new Response(new ReadableStream({
+    pull(controller) {
+      const chunk = pdfBuffer.subarray(0, 64 * 1024);
+      controller.enqueue(chunk);
+      pdfBuffer = pdfBuffer.subarray(chunk.length);
+      if (!pdfBuffer.length) controller.close();
+    },
+  }), {
     status: 200,
     headers: {
       "Content-Type": "application/pdf",
       "Content-Disposition":
-        `attachment; filename="${filename}"`,
+        `attachment; filename="booking.pdf"; filename*=UTF-8''${encodeURIComponent(filename)}`,
       "Cache-Control": "no-store",
     },
   });
@@ -55,49 +61,19 @@ const getLocalChromePath = () => {
   return candidates.find((path) => existsSync(path)) || "";
 };
 
-const getVercelChromiumPath = async (packUrl) => {
-  if (cachedChromiumPath) {
-    return cachedChromiumPath;
-  }
-
-  if (!chromiumDownloadPromise) {
-    chromiumDownloadPromise = import(
-      "@sparticuz/chromium-min"
-    )
-      .then(({ default: chromium }) =>
-        chromium.executablePath(packUrl)
-      )
-      .then((path) => {
-        cachedChromiumPath = path;
-        return path;
-      })
-      .catch((error) => {
-        chromiumDownloadPromise = null;
-        throw error;
-      });
-  }
-
-  return chromiumDownloadPromise;
-};
-
-const launchBrowser = async (requestOrigin) => {
-  const isVercel = Boolean(process.env.VERCEL_ENV);
-
-  if (isVercel) {
-    const { default: chromium } = await import(
-      "@sparticuz/chromium-min"
-    );
-
-    const executablePath =
-      await getVercelChromiumPath(
-        `${requestOrigin}/chromium-pack.tar`
-      );
+const launchBrowser = async () => {
+  if (process.env.VERCEL_ENV) {
+    const { default: chromium } = await import("@sparticuz/chromium");
+    // Concurrent cold starts must share extraction of the bundled binary.
+    chromiumPathPromise ??= chromium.executablePath().catch((error) => {
+      chromiumPathPromise = undefined;
+      throw error;
+    });
+    const executablePath = await chromiumPathPromise;
 
     return puppeteerCore.launch({
-      args: puppeteerCore.defaultArgs({
-        args: chromium.args,
-        headless: "shell",
-      }),
+      // launch adds Puppeteer's defaults. defaultArgs() itself is asynchronous.
+      args: chromium.args,
       executablePath,
       headless: "shell",
       defaultViewport: {
@@ -141,6 +117,7 @@ const launchBrowser = async (requestOrigin) => {
 export async function POST(request) {
   let browser;
   let page;
+  let stage = "request";
   try {
     const blockedCrossSite = rejectCrossSiteRequest(request);
     if (blockedCrossSite) return blockedCrossSite;
@@ -229,7 +206,8 @@ export async function POST(request) {
       );
     }
 
-    browser = await launchBrowser(requestOrigin);
+    stage = "chromium";
+    browser = await launchBrowser();
 
     page = await browser.newPage();
 
@@ -270,56 +248,49 @@ export async function POST(request) {
 
     await page.emulateMediaType("screen");
 
+    stage = "document";
     await page.setContent(html, {
       waitUntil: "load",
       timeout: 30_000,
     });
 
-    await page.evaluate(async () => {
-      if (document.fonts?.ready) {
-        await document.fonts.ready;
-      }
+    stage = "assets";
+    const missing = await page.evaluate(async () => {
+      const images = Array.from(document.images);
+      for (const image of images) image.loading = "eager";
 
-      const pendingImages = Array.from(
-        document.querySelectorAll("img")
-      ).filter((image) => !image.complete);
-
-      await Promise.allSettled(
-        pendingImages.map(
-          (image) =>
-            new Promise((resolve) => {
-              const timer = window.setTimeout(
-                resolve,
-                2500
-              );
-
-              const finish = () => {
-                window.clearTimeout(timer);
-                resolve();
-              };
-
-              image.addEventListener(
-                "load",
-                finish,
-                { once: true }
-              );
-
-              image.addEventListener(
-                "error",
-                finish,
-                { once: true }
-              );
-            })
-        )
-      );
-
-      await new Promise((resolve) =>
-        window.requestAnimationFrame(() =>
-          window.requestAnimationFrame(resolve)
-        )
-      );
+      const verify = async () => {
+        try {
+          await document.fonts.ready;
+          const thai = await document.fonts.load('400 16px "IBM Plex Sans Thai"', "ใบจอง");
+          if (!thai.length || Array.from(document.fonts).some(face => face.status === "error")) {
+            return "font";
+          }
+        } catch {
+          return "font";
+        }
+        for (const [index, image] of images.entries()) {
+          try {
+            await image.decode();
+            if (!image.naturalWidth || !image.naturalHeight) return "image:" + (index + 1);
+          } catch {
+            return "image:" + (index + 1);
+          }
+        }
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return null;
+      };
+      return Promise.race([
+        verify(),
+        new Promise(resolve => setTimeout(() => resolve("assets-timeout"), 15000)),
+      ]);
     });
+    if (missing) {
+      stage = /^(font|image:\d+|assets-timeout)$/.test(missing) ? missing : "assets";
+      throw new Error("Required PDF asset unavailable");
+    }
 
+    stage = "print";
     const pdf = await page.pdf({
       format: "A4",
       printBackground: true,
@@ -333,30 +304,32 @@ export async function POST(request) {
       timeout: 45_000,
     });
 
-    const pdfBuffer = Buffer.from(pdf);
-
-    latestPdfCache = {
-      key: serverCacheKey,
-      buffer: pdfBuffer,
-      createdAt: Date.now(),
-    };
-
-    return createPdfResponse(
-      pdfBuffer,
-      filename
-    );
+    // Do not keep unusually large documents alive between invocations.
+    latestPdfCache = pdf.byteLength <= 4_000_000
+      ? { key: serverCacheKey, buffer: pdf, createdAt: Date.now() }
+      : null;
+    return createPdfResponse(pdf, filename);
   } catch (error) {
-    const message =
-      error?.message ||
-      "ไม่สามารถสร้าง PDF แบบคมชัดได้";
-console.error(
-      "Vector PDF generation error:",
-      error
-    );
-
+    const timeout = error?.name === "TimeoutError" || stage === "assets-timeout";
+    const messages = {
+      request: "อ่านข้อมูลเอกสารไม่ได้",
+      chromium: "เปิดโปรแกรมสร้าง PDF ไม่สำเร็จ",
+      document: "โหลดหน้าเอกสารไม่สำเร็จ",
+      font: "โหลดฟอนต์ภาษาไทย IBM Plex Sans Thai ไม่สำเร็จ",
+      print: "พิมพ์เอกสาร PDF ไม่สำเร็จ",
+    };
+    const message = timeout
+      ? "หมดเวลารอสร้าง PDF"
+      : stage.startsWith("image:")
+        ? `โหลดรูปภาพที่ ${stage.split(":")[1]} ไม่สำเร็จ`
+        : messages[stage] || "โหลดทรัพยากรของเอกสารไม่สำเร็จ";
+    // Never log the submitted HTML, signed URLs or payment data.
+    console.error("Vector PDF generation error", {
+      stage, name: error?.name, code: error?.code, cause: error?.cause?.code,
+    });
     return Response.json(
-      { error: message },
-      { status: 500 }
+      { error: message, stage },
+      { status: timeout ? 504 : stage === "request" ? 400 : 500 }
     );
   } finally {
     if (page) {

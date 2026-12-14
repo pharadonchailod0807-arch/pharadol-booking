@@ -447,9 +447,8 @@ const handleJsonAction = async (
     });
   }
 
-  if (
-    action === "get-slip-data-url"
-  ) {
+  const bookingSlip = brand === "pharadol" && action === "get-booking-slip";
+  if (bookingSlip || action === "get-slip-data-url") {
     const fileId = sanitizeText(
       payload?.fileId,
       240
@@ -472,7 +471,7 @@ const handleJsonAction = async (
         fileId,
         supportsAllDrives: true,
         fields:
-          "id,name,mimeType,size,trashed",
+          bookingSlip ? "id,name,mimeType,size,trashed,parents" : "id,name,mimeType,size,trashed",
       });
 
     const metadata =
@@ -496,7 +495,11 @@ const handleJsonAction = async (
           "application/octet-stream"
       ).toLowerCase();
 
-    if (!mimeType.startsWith("image/")) {
+    // Only the booking export may read a PDF created by the slip uploader.
+    const isBookingPdf = bookingSlip && mimeType === "application/pdf" &&
+      metadata.parents?.includes(parentFolderId) &&
+      metadata.name?.startsWith(`customer-slip-${brand}-`);
+    if (!mimeType.startsWith("image/") && !isBookingPdf) {
       return Response.json(
         {
           success: false,
@@ -536,6 +539,16 @@ const handleJsonAction = async (
           status: 404,
         }
       );
+    }
+
+    if (bookingSlip) {
+      return new Response(fileBuffer, {
+        headers: {
+          "Content-Type": mimeType,
+          "Content-Disposition": "attachment",
+          "Cache-Control": "private, no-store",
+        },
+      });
     }
 
     const dataUrl =

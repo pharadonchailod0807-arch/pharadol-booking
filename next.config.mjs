@@ -29,6 +29,7 @@ const securityHeaders = [
 
 const nextConfig = {
   outputFileTracingIncludes: {
+    "/api/vector-pdf": ["./node_modules/@sparticuz/chromium/bin/**"],
     "/api/purchase/**": [
       "./public/purchase/document.css", "./public/equipment/NotoSansThai.ttf",
       "./public/adisorn-logo.png", "./public/pharadol-logo.jpeg", "./node_modules/@sparticuz/chromium/bin/**",

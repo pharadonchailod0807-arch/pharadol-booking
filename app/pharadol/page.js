@@ -4,6 +4,8 @@
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import dynamic from "next/dynamic";
+import { flushSync } from "react-dom";
+import { collectPaymentProofs, loadBookingSlip, prepareSlipImage, renderBookingPdf } from "@/app/lib/bookingVectorPdf";
 import { useRouter } from "next/navigation";
 import BookingTermsPage from "@/app/components/BookingTermsPage";
 import { supabase } from "@/lib/supabase";
@@ -771,6 +773,7 @@ const [previewBookingNumber, setPreviewBookingNumber] = useState(
   getImmediatePreviewBookingNumber
 );
 const [isLoadingPreviewBookingNumber, setIsLoadingPreviewBookingNumber] = useState(false);
+const [pdfPayments, setPdfPayments] = useState(null);
 const [isExporting, setIsExporting] = useState(false);
 const [draftStatus, setDraftStatus] = useState("");
 const [isDraftReady, setIsDraftReady] = useState(false);
@@ -885,8 +888,10 @@ const emailSendMessageClass =
     error: "border-red-200 bg-red-50 text-red-700",
   }[emailSendStatus] || "border-zinc-200 bg-zinc-50 text-zinc-700";
 
-const HIGH_QUALITY_PDF_ERROR_MESSAGE =
-  "สร้าง PDF คุณภาพสูงไม่สำเร็จ กรุณาลองใหม่";
+const pdfErrorMessage = (error) => {
+  if (error?.name === "TimeoutError") return "หมดเวลารอสร้าง PDF กรุณาลองใหม่";
+  return error?.message || "สร้าง PDF คุณภาพสูงไม่สำเร็จ กรุณาลองใหม่";
+};
 
 const customerNameSuggestions = getAutocompleteSuggestions(
   autocompleteOptions,
@@ -3899,13 +3904,14 @@ const formattedEventDate = formatThaiDateInput(eventDate);
 
 
 const downloadPDF = async () => {
-  if (isExporting) return;
+  if (isExporting || attachmentLockRef.current) return;
   if (!hasBookingNumber) {
     window.alert("กรุณาบันทึกใบจองก่อนดาวน์โหลด PDF เพื่อให้ระบบออกเลขใบจองจริง");
     return;
   }
   if (!validateBooking()) return;
 
+  attachmentLockRef.current = true;
   setIsExporting(true);
 
   try {
@@ -3913,8 +3919,9 @@ const downloadPDF = async () => {
     downloadBlob(pdfAttachment.blob, pdfAttachment.filename);
   } catch (error) {
     console.error("PDF export error:", error);
-    alert(HIGH_QUALITY_PDF_ERROR_MESSAGE);
+    alert(pdfErrorMessage(error));
   } finally {
+    attachmentLockRef.current = false;
     setIsExporting(false);
   }
 };
@@ -4290,93 +4297,6 @@ const captureBookingPagesAsJpegs = async (jpegQuality = 0.962) => {
 };;;
 
 
-const compressPortablePdfImage = async (
-  source,
-  maxDimension = 2200,
-  quality = 0.9
-) => {
-  if (
-    !source ||
-    !source.startsWith("data:image/") ||
-    source.length < 900000
-  ) {
-    return source;
-  }
-
-  return new Promise((resolve) => {
-    const image = new Image();
-
-    image.onload = () => {
-      try {
-        const naturalWidth = image.naturalWidth || image.width;
-        const naturalHeight = image.naturalHeight || image.height;
-
-        if (!naturalWidth || !naturalHeight) {
-          resolve(source);
-          return;
-        }
-
-        const ratio = Math.min(
-          1,
-          maxDimension / Math.max(naturalWidth, naturalHeight)
-        );
-
-        const canvas = document.createElement("canvas");
-        canvas.width = Math.max(1, Math.round(naturalWidth * ratio));
-        canvas.height = Math.max(1, Math.round(naturalHeight * ratio));
-
-        const context = canvas.getContext("2d", {
-          alpha: false,
-        });
-
-        if (!context) {
-          resolve(source);
-          return;
-        }
-
-        context.fillStyle = "#ffffff";
-        context.fillRect(0, 0, canvas.width, canvas.height);
-        context.drawImage(image, 0, 0, canvas.width, canvas.height);
-
-        resolve(canvas.toDataURL("image/jpeg", quality));
-      } catch {
-        resolve(source);
-      }
-    };
-
-    image.onerror = () => resolve(source);
-    image.src = source;
-  });
-};
-
-const getPortablePdfImageSource = async (image) => {
-  const source =
-    image.currentSrc ||
-    image.getAttribute("src") ||
-    image.src ||
-    "";
-
-  if (!source) return "";
-
-  if (source.startsWith("data:image/")) {
-    return compressPortablePdfImage(source);
-  }
-
-  if (source.startsWith("blob:")) {
-    const dataUrl = await imageUrlToDataUrl(source);
-
-    return dataUrl
-      ? compressPortablePdfImage(dataUrl)
-      : "";
-  }
-
-  try {
-    return new URL(source, window.location.href).href;
-  } catch {
-    return source;
-  }
-};
-
 const copyPdfFormElementValues = (sourceRoot, clonedRoot) => {
   const sourceFields = Array.from(
     sourceRoot.querySelectorAll("input, textarea, select")
@@ -4419,103 +4339,54 @@ const copyPdfFormElementValues = (sourceRoot, clonedRoot) => {
 };
 
 const createBookingVectorPdfHtml = async () => {
-  const cleanupSlipPreviewForCapture =
-    await prepareSlipPreviewForCapture();
-
-  document.body.classList.add("booking-exporting");
-
-  try {
-    const pages = Array.from(
-      document.querySelectorAll(".print-area")
-    );
-
-    if (pages.length === 0) {
-      throw new Error("ไม่พบหน้าเอกสารสำหรับสร้าง PDF");
-    }
-
-    applyBookingPageNumbers(pages);
-    await waitForNextRender();
-
-    const sourceImages = pages.flatMap((page) =>
-      Array.from(page.querySelectorAll("img"))
-    );
-
-    await Promise.allSettled(
-      sourceImages.map(
-        (image) =>
-          new Promise((resolve) => {
-            if (image.complete) {
-              resolve();
-              return;
-            }
-
-            let timer;
-
-            const finish = () => {
-              window.clearTimeout(timer);
-              image.removeEventListener("load", finish);
-              image.removeEventListener("error", finish);
-              resolve();
-            };
-
-            timer = window.setTimeout(finish, 4000);
-            image.addEventListener("load", finish, {
-              once: true,
-            });
-            image.addEventListener("error", finish, {
-              once: true,
-            });
-          })
-      )
-    );
-
-    const clonedPages = [];
-
-    for (const sourcePage of pages) {
-      const clonedPage = sourcePage.cloneNode(true);
-
-      copyPdfFormElementValues(sourcePage, clonedPage);
-
-      const originalImages = Array.from(
-        sourcePage.querySelectorAll("img")
-      );
-      const copiedImages = Array.from(
-        clonedPage.querySelectorAll("img")
-      );
-
-      for (
-        let imageIndex = 0;
-        imageIndex < originalImages.length;
-        imageIndex += 1
-      ) {
-        const copiedImage = copiedImages[imageIndex];
-
-        if (!copiedImage) continue;
-
-        const portableSource =
-          await getPortablePdfImageSource(
-            originalImages[imageIndex]
-          );
-
-        if (portableSource) {
-          copiedImage.setAttribute("src", portableSource);
-          copiedImage.removeAttribute("srcset");
-        }
+  const primary = { slipImage, slipFileType, slipFileName };
+  const proofs = collectPaymentProofs(primary, paymentTransactions);
+  const payments = [];
+  const files = [];
+  for (const [index, proof] of proofs.entries()) {
+    const number = index + 1;
+    const data = await loadBookingSlip(proof.slipImage, number);
+    const isPdf = isPdfSlipFile(proof.slipImage, proof.slipFileType, proof.slipFileName)
+      || data.startsWith("data:application/pdf");
+    if (isPdf) {
+      if (!data.startsWith("JVBERi0", data.indexOf(",") + 1)) {
+        throw new Error(`ไฟล์ PDF สลิปที่ ${number} ไม่ถูกต้อง`);
       }
-
-      clonedPage
-        .querySelectorAll(".no-print")
-        .forEach((element) => element.remove());
-
-      clonedPages.push(clonedPage);
+      files.push({ name: proof.slipFileName || `slip-${number}.pdf`, data });
     }
+    payments.push({
+      transaction: proof === primary ? null : proof,
+      image: isPdf ? "" : await prepareSlipImage(data, number),
+      pdf: isPdf,
+      filename: proof.slipFileName || "ไฟล์สลิป PDF",
+    });
+  }
 
-    const documentClone =
-      document.documentElement.cloneNode(true);
+  // Use the original payment markup for each receipt. Snapshot synchronously
+  // so the extra pages never appear in the interactive booking preview.
+  document.body.classList.add("booking-exporting");
+  try {
+    if (payments.length) flushSync(() => setPdfPayments(payments));
+    const pages = Array.from(document.querySelectorAll(".print-area"));
+    const paymentCount = pages.filter(page => page.matches(".payment-page")).length;
+    if (paymentCount !== Math.max(1, payments.length)) {
+      throw new Error("เตรียมหน้าเอกสารหรือสลิปสำหรับสร้าง PDF ไม่ครบ");
+    }
+    const clonedPages = pages.map((page) => {
+      const clone = page.cloneNode(true);
+      copyPdfFormElementValues(page, clone);
+      clone.querySelectorAll(".no-print").forEach(element => element.remove());
+      clone.querySelectorAll("img").forEach(image => {
+        image.loading = "eager";
+        image.removeAttribute("srcset");
+      });
+      return clone;
+    });
+    applyBookingPageNumbers(clonedPages);
 
-    documentClone
-      .querySelectorAll("script, noscript")
-      .forEach((element) => element.remove());
+    const documentClone = document.documentElement.cloneNode(false);
+    documentClone.append(document.head.cloneNode(true), document.body.cloneNode(false));
+    documentClone.querySelectorAll("script, noscript").forEach(element => element.remove());
 
     const clonedHead =
       documentClone.querySelector("head");
@@ -4588,7 +4459,6 @@ const createBookingVectorPdfHtml = async () => {
     `;
 
     clonedHead.appendChild(pdfStyle);
-    clonedBody.innerHTML = "";
     clonedBody.classList.add("booking-vector-pdf");
 
     const pdfContainer =
@@ -4596,22 +4466,16 @@ const createBookingVectorPdfHtml = async () => {
 
     pdfContainer.className = "vector-pdf-container";
 
-    clonedPages.forEach((page) => {
-      pdfContainer.appendChild(page);
-    });
-
+    const marker = "<!--booking-pages-->";
+    pdfContainer.appendChild(document.createComment("booking-pages"));
     clonedBody.appendChild(pdfContainer);
-
-    return {
-      html: `<!doctype html>${documentClone.outerHTML}`,
-      origin: window.location.origin,
-    };
+    const [prefix, suffix] = `<!doctype html>${documentClone.outerHTML}`.split(marker);
+    return { prefix, pages: clonedPages.map(page => page.outerHTML), suffix, files };
   } finally {
+    if (payments.length) flushSync(() => setPdfPayments(null));
     document.body.classList.remove("booking-exporting");
-    await cleanupSlipPreviewForCapture();
   }
 };
-
 
 const createBookingPdfCacheKey = async (html, filename) => {
   const source = `${filename}\u0000${html}`;
@@ -4725,42 +4589,7 @@ const createBookingPdfAttachment = async ({ onStatus } = {}) => {
       await onStatus("กำลังสร้าง PDF คุณภาพสูง...");
     }
 
-    const response = await fetch("/api/vector-pdf", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        html: vectorDocument.html,
-        origin: vectorDocument.origin,
-        filename,
-      }),
-    });
-
-    if (!response.ok) {
-      const result = await response.json().catch(() => ({}));
-
-      throw new Error(
-        result?.error ||
-          "ไม่สามารถสร้าง PDF แบบคมชัดได้"
-      );
-    }
-
-    const blob = await response.blob();
-
-    if (
-      !blob ||
-      blob.size === 0 ||
-      !String(blob.type).includes("pdf")
-    ) {
-      throw new Error("ระบบได้รับไฟล์ PDF ที่ไม่สมบูรณ์");
-    }
-
-    if (onStatus) {
-      await onStatus("กำลังแนบไฟล์...");
-    }
-
-    const base64 = await blobToBase64(blob);
+    const blob = await renderBookingPdf(vectorDocument, filename);
 
     if (onStatus) {
       await onStatus("พร้อมส่งแล้ว", "success");
@@ -4769,7 +4598,6 @@ const createBookingPdfAttachment = async ({ onStatus } = {}) => {
     return {
       filename,
       blob,
-      base64,
     };
   })();
 
@@ -5037,8 +4865,8 @@ const sendBookingEmail = async () => {
   } catch (error) {
     console.error("Cannot create booking PDF attachment", error);
     setEmailSendStatus("error");
-    setEmailSendMessage(HIGH_QUALITY_PDF_ERROR_MESSAGE);
-    window.alert(HIGH_QUALITY_PDF_ERROR_MESSAGE);
+    setEmailSendMessage(pdfErrorMessage(error));
+    window.alert(pdfErrorMessage(error));
     setPreparingSendChannel("");
     attachmentLockRef.current = false;
     setIsPreparingAttachment(false);
@@ -5137,8 +4965,8 @@ const sendBookingSms = async () => {
 
     console.error("Cannot create booking PDF for SMS", error);
     setEmailSendStatus("error");
-    setEmailSendMessage(HIGH_QUALITY_PDF_ERROR_MESSAGE);
-    window.alert(HIGH_QUALITY_PDF_ERROR_MESSAGE);
+    setEmailSendMessage(pdfErrorMessage(error));
+    window.alert(pdfErrorMessage(error));
   } finally {
     setPreparingSendChannel("");
     attachmentLockRef.current = false;
@@ -5275,7 +5103,7 @@ const sendBookingSmsLink = async () => {
 
     const message = isPdfReady
       ? error?.message || "ไม่สามารถส่ง SMS พร้อมลิงก์เอกสารได้"
-      : HIGH_QUALITY_PDF_ERROR_MESSAGE;
+      : pdfErrorMessage(error);
 
     setEmailSendStatus("error");
     setEmailSendMessage(message);
@@ -5305,7 +5133,7 @@ const confirmSendBookingEmail = async () => {
     let driveUploadError = "";
     const currentBooking = readObjectFromStorage(CURRENT_BOOKING_KEY);
 
-    if (!emailPreview.pdfAttachment?.base64 || !emailPreview.pdfAttachment?.filename) {
+    if (!emailPreview.pdfAttachment?.blob?.size || !emailPreview.pdfAttachment?.filename) {
       throw new Error("ไม่พบไฟล์ PDF สำหรับแนบอีเมล กรุณาสร้าง PDF ใหม่อีกครั้ง");
     }
 
@@ -5345,7 +5173,7 @@ const confirmSendBookingEmail = async () => {
       subject: emailPreview.subject,
       text: finalBody,
       pdfDriveFileId: driveFile?.id || "",
-      pdfBase64: driveFile?.id ? "" : emailPreview.pdfAttachment.base64,
+      pdfBase64: driveFile?.id ? "" : await blobToBase64(emailPreview.pdfAttachment.blob),
       filename: emailPreview.pdfAttachment.filename,
     };
 
@@ -6917,7 +6745,21 @@ const renderSendActionContent = (channel, idleLabel, idleIcon = null) => {
 
         {!isCustomerView && (
           <>
+        {(pdfPayments || [null]).map((proof, index) => {
+          const transaction = proof?.transaction;
+          const date = transaction ? transaction.date : paymentDate;
+          const time = transaction ? transaction.time : paymentTime;
+          const method = transaction ? transaction.method : paymentMethod;
+          const amount = transaction ? transaction.amount : paymentAmount;
+          const note = transaction ? transaction.note : paymentNote;
+          const status = transaction
+            ? getPaymentDisplayStatus(transaction.status, transaction.amount)
+            : paymentDisplayStatus;
+          const preview = proof ? proof.image : slipPdfPreviewUrl || slipPreviewUrl;
+          const failed = !proof && (slipPreviewFailed || slipPdfPreviewFailed);
+          return (
         <div
+          key={index}
           className="print-area payment-page bg-white w-[210mm] h-[297mm] mx-auto shadow-2xl p-8 flex flex-col overflow-hidden mt-10"
         >
           <div className="-mt-4 -translate-y-3 flex justify-between items-center pb-2 shrink-0">
@@ -6976,8 +6818,8 @@ const renderSendActionContent = (channel, idleLabel, idleIcon = null) => {
               <div className="mb-1.5">
                 <p className="text-xs text-zinc-500">วันที่ชำระ</p>
                 <p className="mt-0.5 text-sm font-semibold leading-none">
-                  {paymentDate
-                    ? new Date(paymentDate).toLocaleDateString("th-TH")
+                  {date
+                    ? new Date(date).toLocaleDateString("th-TH")
                     : "-"}
                 </p>
               </div>
@@ -6985,30 +6827,30 @@ const renderSendActionContent = (channel, idleLabel, idleIcon = null) => {
               <div className="mb-1.5">
                 <p className="text-xs text-zinc-500">เวลาชำระ</p>
                 <p className="mt-0.5 text-sm font-semibold leading-none">
-                  {paymentTime ? `${paymentTime} น.` : "-"}
+                  {time ? `${time} น.` : "-"}
                 </p>
               </div>
 
               <div className="mb-1.5">
                 <p className="text-xs text-zinc-500">ช่องทางการชำระ</p>
                 <p className="mt-0.5 text-sm font-semibold leading-none">
-                  {paymentMethod || "-"}
+                  {method || "-"}
                 </p>
               </div>
 
               <div className="mb-1.5">
                 <p className="text-xs text-zinc-500">ยอดชำระ</p>
                 <p className="mt-0.5 text-lg font-bold leading-none">
-                  ฿ {Number(paymentAmount || 0).toLocaleString()}
+                  ฿ {Number(amount || 0).toLocaleString()}
                 </p>
               </div>
 
               <div className="mb-1.5">
                 <p className="text-xs text-zinc-500">สถานะ</p>
                 <p
-                  className={`mt-1 inline-flex whitespace-nowrap rounded-full border px-1.5 py-0.5 text-[10px] font-bold leading-none ${paymentDisplayStatusClass}`}
+                  className={`mt-1 inline-flex whitespace-nowrap rounded-full border px-1.5 py-0.5 text-[10px] font-bold leading-none ${getPaymentDisplayStatusClass(status)}`}
                 >
-                  {paymentDisplayStatus}
+                  {status}
                 </p>
               </div>
 
@@ -7028,7 +6870,7 @@ const renderSendActionContent = (channel, idleLabel, idleIcon = null) => {
               <div className="col-span-2 mb-1.5">
                 <p className="text-xs text-zinc-500">หมายเหตุ</p>
                 <p className="text-xs whitespace-pre-wrap leading-snug">
-                  {paymentNote || "-"}
+                  {note || "-"}
                 </p>
               </div>
             </div>
@@ -7057,20 +6899,16 @@ const renderSendActionContent = (channel, idleLabel, idleIcon = null) => {
           </div>
 
           <div className="flex min-h-[260px] items-center justify-center overflow-hidden rounded-2xl border border-zinc-200 bg-zinc-50 p-5">
-            {slipImage &&
-            slipIsImage &&
-            (slipPdfPreviewUrl || slipPreviewUrl) &&
-            !slipPreviewFailed &&
-            !slipPdfPreviewFailed ? (
+            {preview && (proof || slipIsImage) && !failed ? (
               <div className="flex w-full flex-col items-center justify-center gap-3">
                 <img
-                  src={slipPdfPreviewUrl || slipPreviewUrl}
+                  src={preview}
                   alt="หลักฐานการโอนงาน"
                   width="1000"
                   height="750"
                   loading="lazy"
                   decoding="async"
-                  onError={() => setSlipPreviewFailed(true)}
+                  onError={proof ? undefined : () => setSlipPreviewFailed(true)}
                   className="max-h-[300px] w-full rounded-xl object-contain md:max-h-[420px]"
                 />
                 <button
@@ -7081,7 +6919,7 @@ const renderSendActionContent = (channel, idleLabel, idleIcon = null) => {
                   ดูสลิปเต็ม
                 </button>
               </div>
-            ) : slipImage && slipIsImage && (slipPreviewFailed || slipPdfPreviewFailed) ? (
+            ) : slipImage && slipIsImage && failed ? (
               <div className="flex min-h-[240px] w-full flex-col items-center justify-center gap-4 rounded-3xl border border-dashed border-zinc-200 bg-zinc-50 px-6 py-10 text-center">
                 <div className="rounded-full bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-500">
                   มีไฟล์แนบ
@@ -7104,14 +6942,14 @@ const renderSendActionContent = (channel, idleLabel, idleIcon = null) => {
                   ดูสลิปเต็ม
                 </button>
               </div>
-            ) : slipImage && slipIsPdf ? (
+            ) : (proof ? proof.pdf : slipImage && slipIsPdf) ? (
               <div className="flex min-h-[240px] w-full flex-col items-center justify-center gap-4 rounded-3xl border border-dashed border-zinc-200 bg-zinc-50 px-6 py-10 text-center">
                 <div className="rounded-full bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-500">
                   ไฟล์ PDF
                 </div>
                 <div>
                   <p className="text-lg font-bold text-zinc-800">ไฟล์สลิป PDF</p>
-                  <p className="mt-1 text-sm text-zinc-400">{slipDisplayName}</p>
+                  <p className="mt-1 text-sm text-zinc-400">{proof?.filename || slipDisplayName}</p>
                 </div>
                 <button
                   type="button"
@@ -7152,6 +6990,8 @@ const renderSendActionContent = (channel, idleLabel, idleIcon = null) => {
             </div>
           </div>
         </div>
+          );
+        })}
 
         {shouldShowPrimaryPackagePage && (
         <div
